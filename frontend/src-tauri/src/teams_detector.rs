@@ -274,13 +274,40 @@ mod win {
         }
     }
 
-    /// Extract a nice meeting name from a window title by stripping
-    /// the " | Microsoft Teams" suffix.
+    /// Teams view labels that prefix the meeting subject in window titles.
+    const VIEW_LABELS: &[&str] = &["Meeting join", "Meeting compact view"];
+
+    /// Extract the meeting subject from a Teams window title such as
+    /// "Meeting join | <subject> | <organization> | <account> | Microsoft Teams".
     pub fn extract_meeting_title(raw_title: &str) -> String {
-        if let Some(pos) = raw_title.find(" | Microsoft Teams") {
-            raw_title[..pos].to_string()
-        } else {
-            raw_title.to_string()
+        raw_title
+            .split(" | ")
+            .map(str::trim)
+            .find(|part| {
+                !part.is_empty()
+                    && *part != "Microsoft Teams"
+                    && !part.contains('@')
+                    && !VIEW_LABELS.contains(part)
+            })
+            .unwrap_or(raw_title)
+            .to_string()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::extract_meeting_title;
+
+        #[test]
+        fn extracts_subject_from_teams_titles() {
+            for raw in [
+                "Weekly Sync | Contoso | user@example.com | Microsoft Teams",
+                "Meeting join | Weekly Sync | Contoso | user@example.com | Microsoft Teams",
+                "Meeting compact view | Weekly Sync | Contoso | Microsoft Teams",
+            ] {
+                assert_eq!(extract_meeting_title(raw), "Weekly Sync");
+            }
+            assert_eq!(extract_meeting_title("Design review | Microsoft Teams"), "Design review");
+            assert_eq!(extract_meeting_title("Untitled"), "Untitled");
         }
     }
 
