@@ -1,8 +1,12 @@
 {
   "bundle": {
+    "createUpdaterArtifacts": false,
     "resources": {
       "templates-generated": "templates-generated",
       "binaries/onnxruntime": "."
+    },
+    "windows": {
+      "signCommand": null
     }
   }
 }
