@@ -178,8 +178,10 @@ export function usePaginatedTranscripts({
         reset();
         const requestId = requestIdRef.current;
         try {
-            await loadMetadata(requestId);
-            await loadTranscriptsAtOffset(requestId, 0, false);
+            await Promise.all([
+                loadMetadata(requestId),
+                loadTranscriptsAtOffset(requestId, 0, false),
+            ]);
         } finally {
             if (isCurrentRequest(requestId)) setIsLoading(false);
         }

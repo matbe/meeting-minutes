@@ -95,129 +95,95 @@ export const AudioPlayer = forwardRef<AudioPlayerRef, AudioPlayerProps>(
       console.log('🔊 [AudioPlayer] Starting audio load for:', audioFilePath);
       setIsLoading(true);
       setError(null);
-      
+
+      let cancelled = false;
       let blobUrl: string | null = null;
 
-      // Load audio file using Tauri command and create blob URL
-      const loadAudioFile = async () => {
-        try {
-          console.log('🔊 [AudioPlayer] Step 1: Reading file via Tauri command...');
-          
-          // Read file as base64 using our Tauri command
-          const base64Data = await invoke<string>('get_meeting_audio_data', {
-            audioPath: audioFilePath
-          });
-          console.log('🔊 [AudioPlayer] Step 2: Received base64 data, length:', base64Data.length, 'chars');
-          
-          if (!base64Data || base64Data.length === 0) {
-            throw new Error('Received empty data from server');
-          }
-          
-          // Convert base64 to Blob using atob (handles large files better than fetch)
-          console.log('🔊 [AudioPlayer] Step 3: Converting base64 to blob...');
-          const blob = base64ToBlob(base64Data, 'audio/mp4');
-          console.log('🔊 [AudioPlayer] Step 4: Blob created, size:', blob.size, 'bytes');
-          
-          // Create blob URL
-          console.log('🔊 [AudioPlayer] Step 5: Creating blob URL...');
-          blobUrl = URL.createObjectURL(blob);
-          console.log('🔊 [AudioPlayer] Step 6: Blob URL created:', blobUrl);
-          
-          // Create audio element
-          console.log('🔊 [AudioPlayer] Step 7: Creating Audio element...');
-          const audio = new Audio();
-          audio.src = blobUrl;
-
-          audio.onloadedmetadata = () => {
-            console.log('🔊 [AudioPlayer] ✅ Audio loaded successfully!');
-            console.log('🔊 [AudioPlayer]   Duration:', audio.duration, 'seconds');
-            console.log('🔊 [AudioPlayer]   Ready state:', audio.readyState);
-            setDuration(audio.duration);
-            setIsLoading(false);
-          };
-
-          audio.onerror = (e) => {
-            const errorDetails = audio.error 
-              ? `Code: ${audio.error.code}, Message: ${audio.error.message}`
-              : 'Unknown error';
-            console.error('🔊 [AudioPlayer] ❌ Audio element error:', errorDetails);
-            console.error('🔊 [AudioPlayer] Event:', e);
-            setError(`Audio decode error: ${errorDetails}`);
-            setIsLoading(false);
-          };
-
-          audio.ontimeupdate = () => {
-            setCurrentTime(audio.currentTime);
-            onTimeUpdateRef.current?.(audio.currentTime);
-          };
-
-          audio.onended = () => {
-            setIsPlaying(false);
-          };
-
-          audio.onplay = () => setIsPlaying(true);
-          audio.onpause = () => setIsPlaying(false);
-
-          audioRef.current = audio;
-        } catch (err) {
-          const errMsg = err instanceof Error ? err.message : String(err);
-          console.error('🔊 [AudioPlayer] ❌ Failed to load audio:', errMsg);
-          
-          // Fallback: try using convertFileSrc (asset protocol)
-          console.log('🔊 [AudioPlayer] Trying fallback with asset protocol...');
-          try {
-            const assetUrl = convertFileSrc(audioFilePath);
-            console.log('🔊 [AudioPlayer] Fallback asset URL:', assetUrl);
-            
-            const audio = new Audio();
-            audio.src = assetUrl;
-
-            audio.onloadedmetadata = () => {
-              console.log('🔊 [AudioPlayer] ✅ Audio loaded via asset protocol!');
-              console.log('🔊 [AudioPlayer]   Duration:', audio.duration, 'seconds');
-              setDuration(audio.duration);
-              setIsLoading(false);
-            };
-
-            audio.onerror = (e) => {
-              const errorDetails = audio.error 
-                ? `Code: ${audio.error.code}, Message: ${audio.error.message}`
-                : 'Unknown error';
-              console.error('🔊 [AudioPlayer] ❌ Asset protocol also failed:', errorDetails);
-              setError(`Failed to load audio: ${errMsg}`);
-              setIsLoading(false);
-            };
-
-            audio.ontimeupdate = () => {
-              setCurrentTime(audio.currentTime);
-              onTimeUpdateRef.current?.(audio.currentTime);
-            };
-
-            audio.onended = () => {
-              setIsPlaying(false);
-            };
-
-            audio.onplay = () => setIsPlaying(true);
-            audio.onpause = () => setIsPlaying(false);
-
-            audioRef.current = audio;
-          } catch (fallbackErr) {
-            const fallbackErrMsg = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
-            console.error('🔊 [AudioPlayer] ❌ Fallback also failed:', fallbackErrMsg);
-            setError(`Failed to load audio: ${errMsg}`);
-            setIsLoading(false);
-          }
-        }
-      };
-
-      loadAudioFile();
-
-      return () => {
+      const detachAudio = () => {
         if (audioRef.current) {
           audioRef.current.pause();
           audioRef.current.src = '';
           audioRef.current = null;
         }
+      };
+
+      const attachAudio = (src: string, source: string, onFail: (errorDetails: string) => void) => {
+        const audio = new Audio();
+        audio.preload = 'metadata';
+
+        audio.onloadedmetadata = () => {
+          if (cancelled) return;
+          console.log(`🔊 [AudioPlayer] ✅ Audio loaded via ${source}, duration:`, audio.duration, 'seconds');
+          setDuration(audio.duration);
+          setIsLoading(false);
+        };
+
+        audio.onerror = () => {
+          if (cancelled || audioRef.current !== audio) return;
+          const errorDetails = audio.error
+            ? `Code: ${audio.error.code}, Message: ${audio.error.message}`
+            : 'Unknown error';
+          console.error(`🔊 [AudioPlayer] ❌ Audio error via ${source}:`, errorDetails);
+          onFail(errorDetails);
+        };
+
+        audio.ontimeupdate = () => {
+          setCurrentTime(audio.currentTime);
+          onTimeUpdateRef.current?.(audio.currentTime);
+        };
+
+        audio.onended = () => {
+          setIsPlaying(false);
+        };
+
+        audio.onplay = () => setIsPlaying(true);
+        audio.onpause = () => setIsPlaying(false);
+
+        audioRef.current = audio;
+        audio.src = src;
+      };
+
+      // Fallback for files outside the asset protocol scope: read the whole
+      // file over IPC as base64. Slow and memory-heavy for long recordings.
+      const loadViaBase64 = async (assetError: string) => {
+        detachAudio();
+        try {
+          const base64Data = await invoke<string>('get_meeting_audio_data', {
+            audioPath: audioFilePath
+          });
+          if (cancelled) return;
+          if (!base64Data || base64Data.length === 0) {
+            throw new Error('Received empty data from server');
+          }
+
+          blobUrl = URL.createObjectURL(base64ToBlob(base64Data, 'audio/mp4'));
+          attachAudio(blobUrl, 'base64 blob', (errorDetails) => {
+            setError(`Audio decode error: ${errorDetails}`);
+            setIsLoading(false);
+          });
+        } catch (err) {
+          if (cancelled) return;
+          const errMsg = err instanceof Error ? err.message : String(err);
+          console.error('🔊 [AudioPlayer] ❌ Base64 fallback failed:', errMsg);
+          setError(`Failed to load audio: ${errMsg} (asset protocol: ${assetError})`);
+          setIsLoading(false);
+        }
+      };
+
+      // Primary: stream the file through the asset protocol. The webview uses
+      // range requests, so only the header is read before metadata is ready.
+      try {
+        attachAudio(convertFileSrc(audioFilePath), 'asset protocol', (errorDetails) => {
+          console.log('🔊 [AudioPlayer] Falling back to base64 load...');
+          void loadViaBase64(errorDetails);
+        });
+      } catch (err) {
+        void loadViaBase64(err instanceof Error ? err.message : String(err));
+      }
+
+      return () => {
+        cancelled = true;
+        detachAudio();
         if (blobUrl) {
           URL.revokeObjectURL(blobUrl);
         }
