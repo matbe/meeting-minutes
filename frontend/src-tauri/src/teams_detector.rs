@@ -93,16 +93,46 @@ impl TeamsDetectorState {
     }
 }
 
+/// Screen rectangle of a Teams window, in physical pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct WindowRect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+/// Result of one detection poll while Teams is in a call.
+#[derive(Debug, Clone)]
+struct Detection {
+    title: Option<String>,
+    rect: Option<WindowRect>,
+    /// True when the call was confirmed by Teams holding the microphone,
+    /// false when it was inferred from window titles only.
+    from_mic: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum OverlayMode {
+    MeetingDetected,
+    MeetingEnded,
+}
+
 pub struct DetectorInner {
     pub state: TeamsDetectionState,
     pub meeting_title: Option<String>,
     meeting_started_at: Option<chrono::DateTime<chrono::Utc>>,
     /// Timestamp when the last meeting ended. Used to enforce a cooldown
     /// period so post-meeting Teams screens don't trigger an immediate
-    /// re-detection.
+    /// re-detection (window-title fallback only).
     last_ended_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Where the meeting window is, so the overlay opens on the same monitor.
+    meeting_rect: Option<WindowRect>,
     consecutive_detected: u32,
     consecutive_absent: u32,
+    overlay: Option<OverlayMode>,
+    /// Countdown that stops the recording after a meeting ends.
+    auto_stop: Option<tokio::task::JoinHandle<()>>,
     background: BackgroundTask,
 }
 
@@ -113,8 +143,11 @@ impl Default for DetectorInner {
             meeting_title: None,
             meeting_started_at: None,
             last_ended_at: None,
+            meeting_rect: None,
             consecutive_detected: 0,
             consecutive_absent: 0,
+            overlay: None,
+            auto_stop: None,
             background: BackgroundTask::default(),
         }
     }
@@ -126,13 +159,19 @@ impl Default for DetectorInner {
 
 #[cfg(target_os = "windows")]
 mod win {
+    use super::WindowRect;
     use std::collections::HashSet;
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
-    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, TRUE};
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{BOOL, ERROR_SUCCESS, HWND, LPARAM, RECT, TRUE};
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER,
+        KEY_READ, RRF_RT_REG_QWORD,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-        IsWindowVisible,
+        EnumWindows, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+        GetWindowThreadProcessId, IsWindowVisible,
     };
 
     /// Patterns that indicate a regular (non-meeting) Teams window.
@@ -145,14 +184,31 @@ mod win {
         "Files |",
         "Apps |",
         "Calls |",
+        "Copilot |",
+        "OneDrive |",
+        "People |",
+        "Search |",
+        "Settings |",
+        "Assignments |",
+        "Planner |",
+        "Approvals |",
+        "Communities |",
+        "Community |",
+        "Shifts |",
+        "Viva ",
     ];
 
-    /// Return `(is_meeting_window, title)` tuples for all visible windows belonging
-    /// to the given set of PIDs.
-    pub fn find_teams_meeting_windows(teams_pids: &HashSet<u32>) -> Vec<(bool, String)> {
+    pub struct TeamsWindow {
+        pub title: String,
+        pub is_meeting: bool,
+        pub rect: Option<WindowRect>,
+    }
+
+    /// All visible, titled windows belonging to the given set of PIDs.
+    pub fn find_teams_windows(teams_pids: &HashSet<u32>) -> Vec<TeamsWindow> {
         struct CallbackData {
             pids: HashSet<u32>,
-            results: Vec<(bool, String)>,
+            results: Vec<TeamsWindow>,
         }
 
         let mut data = CallbackData {
@@ -172,12 +228,10 @@ mod win {
         unsafe extern "system" fn enum_windows_callback(hwnd: HWND, lparam: LPARAM) -> BOOL {
             let data = unsafe { &mut *(lparam.0 as *mut CallbackData) };
 
-            // Check visibility
             if !IsWindowVisible(hwnd).as_bool() {
                 return TRUE;
             }
 
-            // Check PID
             let mut pid: u32 = 0;
             unsafe {
                 GetWindowThreadProcessId(hwnd, Some(&mut pid));
@@ -186,7 +240,6 @@ mod win {
                 return TRUE;
             }
 
-            // Get window title
             let len = unsafe { GetWindowTextLengthW(hwnd) };
             if len == 0 {
                 return TRUE;
@@ -204,11 +257,19 @@ mod win {
                 return TRUE;
             }
 
+            let mut r = RECT::default();
+            let rect = unsafe { GetWindowRect(hwnd, &mut r) }.ok().map(|_| WindowRect {
+                left: r.left,
+                top: r.top,
+                right: r.right,
+                bottom: r.bottom,
+            });
+
             let is_meeting = !NON_MEETING_PATTERNS
                 .iter()
                 .any(|p| title.starts_with(p) || title == *p);
 
-            data.results.push((is_meeting, title));
+            data.results.push(TeamsWindow { title, is_meeting, rect });
             TRUE
         }
     }
@@ -222,14 +283,113 @@ mod win {
             raw_title.to_string()
         }
     }
+
+    const MIC_CONSENT_KEY: &str =
+        r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone";
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn subkey_names(parent: HKEY, path: &str) -> Vec<String> {
+        let mut names = Vec::new();
+        let path_w = wide(path);
+        let mut key = HKEY::default();
+        unsafe {
+            if RegOpenKeyExW(parent, PCWSTR(path_w.as_ptr()), 0, KEY_READ, &mut key) != ERROR_SUCCESS {
+                return names;
+            }
+            let mut index = 0;
+            loop {
+                let mut buf = [0u16; 512];
+                let mut len = buf.len() as u32;
+                let status = RegEnumKeyExW(
+                    key,
+                    index,
+                    PWSTR(buf.as_mut_ptr()),
+                    &mut len,
+                    None,
+                    PWSTR::null(),
+                    None,
+                    None,
+                );
+                if status != ERROR_SUCCESS {
+                    break;
+                }
+                names.push(String::from_utf16_lossy(&buf[..len as usize]));
+                index += 1;
+            }
+            let _ = RegCloseKey(key);
+        }
+        names
+    }
+
+    fn read_qword(path: &str, value: &str) -> Option<u64> {
+        let path_w = wide(path);
+        let value_w = wide(value);
+        let mut data: u64 = 0;
+        let mut size = std::mem::size_of::<u64>() as u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                PCWSTR(path_w.as_ptr()),
+                PCWSTR(value_w.as_ptr()),
+                RRF_RT_REG_QWORD,
+                None,
+                Some(&mut data as *mut u64 as *mut core::ffi::c_void),
+                Some(&mut size),
+            )
+        };
+        (status == ERROR_SUCCESS).then_some(data)
+    }
+
+    /// Whether Teams currently holds the microphone, based on the Windows
+    /// privacy usage records (the same data behind the taskbar mic icon).
+    /// `None` when Windows has no microphone record for Teams at all.
+    pub fn teams_mic_in_use() -> Option<bool> {
+        let mut keys: Vec<String> = subkey_names(HKEY_CURRENT_USER, MIC_CONSENT_KEY)
+            .into_iter()
+            .filter(|name| name.starts_with("MSTeams_"))
+            .map(|name| format!(r"{}\{}", MIC_CONSENT_KEY, name))
+            .collect();
+
+        // Classic Teams is not a packaged app.
+        let non_packaged = format!(r"{}\NonPackaged", MIC_CONSENT_KEY);
+        keys.extend(
+            subkey_names(HKEY_CURRENT_USER, &non_packaged)
+                .into_iter()
+                .filter(|name| {
+                    let lower = name.to_ascii_lowercase();
+                    lower.ends_with("#teams.exe") || lower.ends_with("#ms-teams.exe")
+                })
+                .map(|name| format!(r"{}\{}", non_packaged, name)),
+        );
+
+        let mut found = false;
+        for key in keys {
+            let Some(start) = read_qword(&key, "LastUsedTimeStart") else {
+                continue;
+            };
+            found = true;
+            let stop = read_qword(&key, "LastUsedTimeStop").unwrap_or(0);
+            if start > 0 && stop == 0 {
+                return Some(true);
+            }
+        }
+        found.then_some(false)
+    }
 }
 
-/// Check whether Teams is currently in a meeting.
-/// Returns `Some(meeting_title)` if yes, `None` otherwise.
+/// Check whether Teams is currently in a call.
 #[cfg(target_os = "windows")]
-fn detect_teams_meeting() -> Option<String> {
+fn detect_teams_meeting() -> Option<Detection> {
     use std::collections::HashSet;
     use sysinfo::System;
+
+    let mic_in_use = win::teams_mic_in_use();
+    if mic_in_use == Some(false) {
+        return None;
+    }
 
     let mut sys = System::new();
     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
@@ -240,194 +400,360 @@ fn detect_teams_meeting() -> Option<String> {
         .filter(|(_, p)| {
             p.name()
                 .to_str()
-                .map(|n| n.eq_ignore_ascii_case("ms-teams.exe"))
+                .map(|n| n.eq_ignore_ascii_case("ms-teams.exe") || n.eq_ignore_ascii_case("teams.exe"))
                 .unwrap_or(false)
         })
         .map(|(pid, _)| pid.as_u32())
         .collect();
 
-    if teams_pids.is_empty() {
-        return None;
+    let windows = if teams_pids.is_empty() {
+        Vec::new()
+    } else {
+        win::find_teams_windows(&teams_pids)
+    };
+    let meeting_window = windows.iter().find(|w| w.is_meeting);
+
+    if mic_in_use == Some(true) {
+        return Some(Detection {
+            title: meeting_window.map(|w| win::extract_meeting_title(&w.title)),
+            rect: meeting_window.or(windows.first()).and_then(|w| w.rect),
+            from_mic: true,
+        });
     }
 
-    let windows = win::find_teams_meeting_windows(&teams_pids);
-
-    // Find the first window that looks like a meeting.
-    for (is_meeting, title) in &windows {
-        if *is_meeting && !title.is_empty() {
-            return Some(win::extract_meeting_title(title));
-        }
-    }
-
-    None
+    // No microphone record for Teams: fall back to window titles only.
+    meeting_window.map(|w| Detection {
+        title: Some(win::extract_meeting_title(&w.title)),
+        rect: w.rect,
+        from_mic: false,
+    })
 }
 
 #[cfg(not(target_os = "windows"))]
-fn detect_teams_meeting() -> Option<String> {
+fn detect_teams_meeting() -> Option<Detection> {
     None
+}
+
+// ---------------------------------------------------------------------------
+// Overlay popup
+// ---------------------------------------------------------------------------
+
+const OVERLAY_LABEL: &str = "teams-overlay";
+const OVERLAY_WIDTH: f64 = 380.0;
+const OVERLAY_HEIGHT: f64 = 160.0;
+const OVERLAY_MARGIN: f64 = 16.0;
+
+/// Seconds the "meeting ended" popup counts down before stopping the recording.
+const AUTO_STOP_SECS: u64 = 30;
+
+/// Ask the main window to start or stop a recording.
+fn request_recording_action<R: Runtime>(app: &AppHandle<R>, action: &str, meeting_title: Option<String>) {
+    log::info!("Teams detection requesting recording action: {}", action);
+    let _ = app.emit(
+        "teams-recording-request",
+        serde_json::json!({ "action": action, "meeting_title": meeting_title }),
+    );
+}
+
+/// Place the overlay in the bottom-right corner of the work area of the monitor
+/// showing the Teams meeting (or the primary monitor).
+fn position_overlay<R: Runtime>(
+    app: &AppHandle<R>,
+    window: &tauri::WebviewWindow<R>,
+    rect: Option<WindowRect>,
+) {
+    let monitors = app.available_monitors().unwrap_or_default();
+    let monitor = rect
+        .and_then(|r| {
+            let (cx, cy) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+            monitors
+                .iter()
+                .find(|m| {
+                    let p = m.position();
+                    let s = m.size();
+                    cx >= p.x && cx < p.x + s.width as i32 && cy >= p.y && cy < p.y + s.height as i32
+                })
+                .cloned()
+        })
+        .or_else(|| app.primary_monitor().ok().flatten())
+        .or_else(|| monitors.into_iter().next());
+
+    let Some(monitor) = monitor else {
+        return;
+    };
+    let scale = monitor.scale_factor();
+    let area = monitor.work_area();
+    let width = (OVERLAY_WIDTH * scale).round() as i32;
+    let height = (OVERLAY_HEIGHT * scale).round() as i32;
+    let margin = (OVERLAY_MARGIN * scale).round() as i32;
+    let x = area.position.x + area.size.width as i32 - width - margin;
+    let y = area.position.y + area.size.height as i32 - height - margin;
+
+    // Move first so a DPI change between monitors doesn't rescale the new size.
+    let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+    let _ = window.set_size(tauri::PhysicalSize::new(width as u32, height as u32));
+    let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+}
+
+impl DetectorInner {
+    fn show_overlay<R: Runtime>(&mut self, app: &AppHandle<R>, mode: OverlayMode, payload: serde_json::Value) {
+        let payload = payload.to_string();
+
+        // Reuse the overlay window once created; showing a hidden webview is
+        // instant, while creating one takes a noticeable moment.
+        let window = match app.get_webview_window(OVERLAY_LABEL) {
+            Some(window) => {
+                let _ = window.eval(&format!(
+                    "window.__meetilyOverlayShow && window.__meetilyOverlayShow({})",
+                    payload
+                ));
+                window
+            }
+            None => {
+                let built = tauri::WebviewWindowBuilder::new(
+                    app,
+                    OVERLAY_LABEL,
+                    tauri::WebviewUrl::App("teams-overlay.html".into()),
+                )
+                .title("Meetily")
+                .inner_size(OVERLAY_WIDTH, OVERLAY_HEIGHT)
+                .resizable(false)
+                .decorations(false)
+                .transparent(true)
+                .shadow(false)
+                .always_on_top(true)
+                .skip_taskbar(true)
+                .focused(false)
+                .visible(false)
+                // Payload is in place before the page script runs, so the
+                // first popup can never come up empty.
+                .initialization_script(&format!("window.__MEETILY_OVERLAY_PAYLOAD__ = {};", payload))
+                .build();
+                match built {
+                    Ok(window) => window,
+                    Err(e) => {
+                        log::error!("Failed to create Teams overlay window: {}", e);
+                        return;
+                    }
+                }
+            }
+        };
+
+        position_overlay(app, &window, self.meeting_rect);
+        let _ = window.set_always_on_top(true);
+        let _ = window.show();
+        self.overlay = Some(mode);
+    }
+
+    fn hide_overlay<R: Runtime>(&mut self, app: &AppHandle<R>) {
+        if let Some(window) = app.get_webview_window(OVERLAY_LABEL) {
+            let _ = window.hide();
+        }
+        self.overlay = None;
+    }
+
+    fn cancel_auto_stop(&mut self) {
+        if let Some(handle) = self.auto_stop.take() {
+            handle.abort();
+        }
+    }
+
+    fn start_auto_stop<R: Runtime>(&mut self, app: &AppHandle<R>) {
+        self.cancel_auto_stop();
+        let app = app.clone();
+        self.auto_stop = Some(tokio::spawn(async move {
+            tokio::time::sleep(tokio::time::Duration::from_secs(AUTO_STOP_SECS)).await;
+            let state = app.state::<TeamsDetectorState>();
+            let mut inner = state.inner.write().await;
+            // Drop (not abort) our own handle: aborting would cancel this task.
+            inner.auto_stop.take();
+            inner.hide_overlay(&app);
+            drop(inner);
+            if crate::audio::recording_commands::is_recording().await {
+                log::info!("Teams meeting ended {}s ago, stopping recording automatically", AUTO_STOP_SECS);
+                request_recording_action(&app, "stop", None);
+            }
+        }));
+    }
+
+    fn reset_meeting(&mut self) {
+        self.state = TeamsDetectionState::Idle;
+        self.meeting_title = None;
+        self.meeting_started_at = None;
+        self.meeting_rect = None;
+        self.consecutive_detected = 0;
+        self.consecutive_absent = 0;
+    }
+
+    fn confirm_meeting<R: Runtime>(&mut self, app: &AppHandle<R>, recording: bool) {
+        let now = chrono::Utc::now();
+        self.state = TeamsDetectionState::InMeeting;
+        self.meeting_started_at = Some(now);
+        self.consecutive_detected = 0;
+
+        let title = self.meeting_title.clone();
+        log::info!("Teams meeting confirmed: {}", title.as_deref().unwrap_or("(untitled)"));
+        let _ = app.emit(
+            "teams-meeting-detected",
+            serde_json::json!({ "meeting_title": title, "detected_at": now.to_rfc3339() }),
+        );
+
+        if !recording {
+            let display = title.unwrap_or_else(|| "Teams meeting".to_string());
+            self.show_overlay(
+                app,
+                OverlayMode::MeetingDetected,
+                serde_json::json!({
+                    "mode": "meeting-detected",
+                    "title": format!("Teams: {}", display),
+                    "subtitle": "Would you like to start recording?",
+                }),
+            );
+        }
+    }
+
+    fn end_meeting<R: Runtime>(&mut self, app: &AppHandle<R>, recording: bool) {
+        let now = chrono::Utc::now();
+        let duration = self
+            .meeting_started_at
+            .map(|t| (now - t).num_seconds())
+            .unwrap_or(0);
+        log::info!("Teams meeting ended (duration: {}s)", duration);
+        let _ = app.emit(
+            "teams-meeting-ended",
+            serde_json::json!({ "ended_at": now.to_rfc3339(), "duration_seconds": duration }),
+        );
+        self.last_ended_at = Some(now);
+
+        if recording {
+            self.show_overlay(
+                app,
+                OverlayMode::MeetingEnded,
+                serde_json::json!({
+                    "mode": "meeting-ended",
+                    "title": format!("Teams meeting ended ({})", format_duration(duration)),
+                    "countdown_seconds": AUTO_STOP_SECS,
+                }),
+            );
+            self.start_auto_stop(app);
+        } else if self.overlay == Some(OverlayMode::MeetingDetected) {
+            // The meeting is over before the start prompt was answered.
+            self.hide_overlay(app);
+        }
+        self.reset_meeting();
+    }
+
+    fn in_cooldown(&self) -> bool {
+        self.last_ended_at
+            .map(|ended| (chrono::Utc::now() - ended).num_seconds() < POST_MEETING_COOLDOWN_SECS)
+            .unwrap_or(false)
+    }
+
+    /// Advance the state machine with one poll result.
+    fn step<R: Runtime>(&mut self, app: &AppHandle<R>, detection: Option<Detection>, recording: bool) {
+        match detection {
+            Some(d) => {
+                self.consecutive_absent = 0;
+                if d.title.is_some() {
+                    self.meeting_title = d.title.clone();
+                }
+                if d.rect.is_some() {
+                    self.meeting_rect = d.rect;
+                }
+                match self.state {
+                    TeamsDetectionState::InMeeting => {}
+                    TeamsDetectionState::MeetingEnding => {
+                        self.state = TeamsDetectionState::InMeeting;
+                    }
+                    TeamsDetectionState::Idle | TeamsDetectionState::MeetingDetected => {
+                        // The call came back while the stop countdown runs
+                        // (e.g. a dropped connection): keep recording.
+                        if self.auto_stop.is_some() {
+                            log::info!("Teams call resumed during auto-stop countdown, continuing recording");
+                            self.cancel_auto_stop();
+                            self.hide_overlay(app);
+                            self.state = TeamsDetectionState::InMeeting;
+                            self.meeting_started_at = Some(chrono::Utc::now());
+                            return;
+                        }
+                        // Post-meeting Teams screens look like meetings to the
+                        // title heuristic; the microphone signal has no such issue.
+                        if !d.from_mic && self.in_cooldown() {
+                            return;
+                        }
+                        self.consecutive_detected += 1;
+                        if self.consecutive_detected >= START_DEBOUNCE {
+                            self.confirm_meeting(app, recording);
+                        } else {
+                            self.state = TeamsDetectionState::MeetingDetected;
+                        }
+                    }
+                }
+            }
+            None => {
+                self.consecutive_detected = 0;
+                match self.state {
+                    TeamsDetectionState::Idle => {}
+                    TeamsDetectionState::MeetingDetected => self.reset_meeting(),
+                    TeamsDetectionState::InMeeting | TeamsDetectionState::MeetingEnding => {
+                        self.consecutive_absent += 1;
+                        if self.consecutive_absent >= END_DEBOUNCE {
+                            self.end_meeting(app, recording);
+                        } else {
+                            self.state = TeamsDetectionState::MeetingEnding;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Close prompts that no longer apply, e.g. recording was started or
+        // stopped from the main window while the popup was showing.
+        match self.overlay {
+            Some(OverlayMode::MeetingDetected) if recording => self.hide_overlay(app),
+            Some(OverlayMode::MeetingEnded) if !recording => {
+                self.cancel_auto_stop();
+                self.hide_overlay(app);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn format_duration(seconds: i64) -> String {
+    let h = seconds / 3600;
+    let m = (seconds % 3600) / 60;
+    if h > 0 {
+        format!("{}h {}m", h, m)
+    } else {
+        format!("{}m", m)
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Background polling loop
 // ---------------------------------------------------------------------------
 
-const POLL_INTERVAL_SECS: u64 = 4;
-const DEBOUNCE_THRESHOLD: u32 = 2;
+const POLL_INTERVAL_SECS: u64 = 2;
+/// Consecutive polls with a call before a meeting is confirmed.
+const START_DEBOUNCE: u32 = 2;
+/// Consecutive polls without a call before a meeting is considered over.
+const END_DEBOUNCE: u32 = 2;
 /// Seconds to wait after a meeting ends before allowing new detection.
 /// Prevents post-meeting Teams screens (summary, feedback) from being
-/// falsely detected as a new meeting.
+/// falsely detected as a new meeting by the window-title fallback.
 const POST_MEETING_COOLDOWN_SECS: i64 = 45;
 
 async fn poll_loop<R: Runtime>(app: AppHandle<R>, state: Arc<RwLock<DetectorInner>>) {
     loop {
         tokio::time::sleep(tokio::time::Duration::from_secs(POLL_INTERVAL_SECS)).await;
 
-        let meeting = tokio::task::spawn_blocking(detect_teams_meeting)
+        let detection = tokio::task::spawn_blocking(detect_teams_meeting)
             .await
             .unwrap_or(None);
+        let recording = crate::audio::recording_commands::is_recording().await;
 
-        let mut inner = state.write().await;
-
-        match (&inner.state, meeting.as_ref()) {
-            // Currently idle and we see a meeting → start debouncing
-            // BUT skip if we're within the post-meeting cooldown period
-            (TeamsDetectionState::Idle, Some(title)) => {
-                if let Some(ended_at) = inner.last_ended_at {
-                    let elapsed = (chrono::Utc::now() - ended_at).num_seconds();
-                    if elapsed < POST_MEETING_COOLDOWN_SECS {
-                        log::debug!(
-                            "Ignoring meeting window during post-meeting cooldown ({}/{}s)",
-                            elapsed,
-                            POST_MEETING_COOLDOWN_SECS
-                        );
-                        // Stay idle, don't start detection cycle
-                        continue;
-                    }
-                    // Cooldown expired, clear it
-                    inner.last_ended_at = None;
-                }
-
-                inner.consecutive_detected += 1;
-                inner.consecutive_absent = 0;
-                inner.meeting_title = Some(title.clone());
-                if inner.consecutive_detected >= DEBOUNCE_THRESHOLD {
-                    inner.state = TeamsDetectionState::InMeeting;
-                    inner.meeting_started_at = Some(chrono::Utc::now());
-                    let title_clone = title.clone();
-                    log::info!("Teams meeting confirmed: {}", title_clone);
-                    let _ = app.emit(
-                        "teams-meeting-detected",
-                        serde_json::json!({
-                            "meeting_title": title_clone,
-                            "detected_at": chrono::Utc::now().to_rfc3339(),
-                        }),
-                    );
-                } else {
-                    inner.state = TeamsDetectionState::MeetingDetected;
-                }
-            }
-            // Debouncing detection and still see it
-            (TeamsDetectionState::MeetingDetected, Some(title)) => {
-                inner.consecutive_detected += 1;
-                inner.consecutive_absent = 0;
-                inner.meeting_title = Some(title.clone());
-                if inner.consecutive_detected >= DEBOUNCE_THRESHOLD {
-                    inner.state = TeamsDetectionState::InMeeting;
-                    inner.meeting_started_at = Some(chrono::Utc::now());
-                    let title_clone = title.clone();
-                    log::info!("Teams meeting confirmed: {}", title_clone);
-                    let _ = app.emit(
-                        "teams-meeting-detected",
-                        serde_json::json!({
-                            "meeting_title": title_clone,
-                            "detected_at": chrono::Utc::now().to_rfc3339(),
-                        }),
-                    );
-                }
-            }
-            // In a meeting and still active
-            (TeamsDetectionState::InMeeting, Some(title)) => {
-                inner.consecutive_absent = 0;
-                // Update title if it changed
-                inner.meeting_title = Some(title.clone());
-            }
-            // In a meeting but meeting window gone → start ending debounce
-            (TeamsDetectionState::InMeeting, None) => {
-                inner.consecutive_absent += 1;
-                inner.consecutive_detected = 0;
-                if inner.consecutive_absent >= DEBOUNCE_THRESHOLD {
-                    let now = chrono::Utc::now();
-                    let duration = inner
-                        .meeting_started_at
-                        .map(|t| (now - t).num_seconds())
-                        .unwrap_or(0);
-                    log::info!(
-                        "Teams meeting ended (duration: {}s)",
-                        duration
-                    );
-                    let _ = app.emit(
-                        "teams-meeting-ended",
-                        serde_json::json!({
-                            "ended_at": now.to_rfc3339(),
-                            "duration_seconds": duration,
-                        }),
-                    );
-                    inner.state = TeamsDetectionState::Idle;
-                    inner.meeting_title = None;
-                    inner.meeting_started_at = None;
-                    inner.last_ended_at = Some(now);
-                    inner.consecutive_detected = 0;
-                    inner.consecutive_absent = 0;
-                } else {
-                    inner.state = TeamsDetectionState::MeetingEnding;
-                }
-            }
-            // Ending debounce and still gone
-            (TeamsDetectionState::MeetingEnding, None) => {
-                inner.consecutive_absent += 1;
-                if inner.consecutive_absent >= DEBOUNCE_THRESHOLD {
-                    let now = chrono::Utc::now();
-                    let duration = inner
-                        .meeting_started_at
-                        .map(|t| (now - t).num_seconds())
-                        .unwrap_or(0);
-                    log::info!(
-                        "Teams meeting ended (duration: {}s)",
-                        duration
-                    );
-                    let _ = app.emit(
-                        "teams-meeting-ended",
-                        serde_json::json!({
-                            "ended_at": now.to_rfc3339(),
-                            "duration_seconds": duration,
-                        }),
-                    );
-                    inner.state = TeamsDetectionState::Idle;
-                    inner.meeting_title = None;
-                    inner.meeting_started_at = None;
-                    inner.last_ended_at = Some(now);
-                    inner.consecutive_detected = 0;
-                    inner.consecutive_absent = 0;
-                }
-            }
-            // Ending but meeting came back
-            (TeamsDetectionState::MeetingEnding, Some(_title)) => {
-                inner.consecutive_absent = 0;
-                inner.state = TeamsDetectionState::InMeeting;
-            }
-            // Debouncing detection but it disappeared → reset
-            (TeamsDetectionState::MeetingDetected, None) => {
-                inner.state = TeamsDetectionState::Idle;
-                inner.consecutive_detected = 0;
-                inner.consecutive_absent = 0;
-                inner.meeting_title = None;
-            }
-            // Idle and no meeting
-            (TeamsDetectionState::Idle, None) => {
-                inner.consecutive_detected = 0;
-                inner.consecutive_absent = 0;
-            }
-        }
+        state.write().await.step(&app, detection, recording);
     }
 }
 
@@ -477,15 +803,32 @@ pub async fn stop_teams_detection<R: Runtime>(app: AppHandle<R>) -> Result<(), S
         let state = app.state::<TeamsDetectorState>();
         let mut guard = state.inner.write().await;
         guard.background.stop();
-        guard.state = TeamsDetectionState::Idle;
-        guard.meeting_title = None;
-        guard.meeting_started_at = None;
+        guard.cancel_auto_stop();
+        guard.hide_overlay(&app);
+        guard.reset_meeting();
         guard.last_ended_at = None;
-        guard.consecutive_detected = 0;
-        guard.consecutive_absent = 0;
         log::info!("Teams meeting detection stopped");
         Ok(())
     }
+}
+
+/// Button actions from the overlay popup.
+#[tauri::command]
+pub async fn teams_overlay_action<R: Runtime>(app: AppHandle<R>, action: String) -> Result<(), String> {
+    let state = app.state::<TeamsDetectorState>();
+    let mut guard = state.inner.write().await;
+    let meeting_title = guard.meeting_title.clone();
+    guard.cancel_auto_stop();
+    guard.hide_overlay(&app);
+    drop(guard);
+
+    match action.as_str() {
+        "start-recording" => request_recording_action(&app, "start", meeting_title),
+        "stop-recording" => request_recording_action(&app, "stop", None),
+        "keep-recording" | "dismiss" => {}
+        other => return Err(format!("Unknown Teams overlay action: {}", other)),
+    }
+    Ok(())
 }
 
 #[tauri::command]

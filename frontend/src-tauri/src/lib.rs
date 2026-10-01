@@ -888,6 +888,7 @@ pub fn run() {
             teams_detector::start_teams_detection,
             teams_detector::stop_teams_detection,
             teams_detector::get_teams_detection_status,
+            teams_detector::teams_overlay_action,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

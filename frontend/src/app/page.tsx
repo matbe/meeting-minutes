@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { RecordingControls } from '@/components/RecordingControls';
 import { useSidebar } from '@/components/Sidebar/SidebarProvider';
 import { usePermissionCheck } from '@/hooks/usePermissionCheck';
@@ -16,7 +16,7 @@ import { useRecordingStateSync } from '@/hooks/useRecordingStateSync';
 import { useRecordingStart } from '@/hooks/useRecordingStart';
 import { useRecordingStop } from '@/hooks/useRecordingStop';
 import { useTranscriptRecovery } from '@/hooks/useTranscriptRecovery';
-import { useTeamsMeetingDetection } from '@/hooks/useTeamsMeetingDetection';
+import { registerTeamsRecordingHandler } from '@/lib/teams-recording-requests';
 import { TranscriptRecovery } from '@/components/TranscriptRecovery';
 import { indexedDBService } from '@/services/indexedDBService';
 import { toast } from 'sonner';
@@ -122,12 +122,28 @@ export default function Home() {
     await handleRecordingStopWithNotes(true);
   }, [handleRecordingStopWithNotes]);
 
-  // Teams meeting detection (Windows only, controlled by user preference)
-  useTeamsMeetingDetection({
-    isRecording: isRecording || recordingState.isRecording,
-    onStartRecording: handleRecordingStartWithNotes,
-    onStopRecording: handleTeamsStopRecording,
+  // Teams meeting detection (Windows only): the Rust detector shows the popup,
+  // TeamsDetectionBridge routes its start/stop requests here.
+  const teamsHandlersRef = useRef({
+    isRecording: false,
+    start: handleRecordingStartWithNotes,
+    stop: handleTeamsStopRecording,
   });
+  teamsHandlersRef.current = {
+    isRecording: isRecording || recordingState.isRecording,
+    start: handleRecordingStartWithNotes,
+    stop: handleTeamsStopRecording,
+  };
+  useEffect(() => registerTeamsRecordingHandler((request) => {
+    const { isRecording: recording, start, stop } = teamsHandlersRef.current;
+    if (request.action === 'start' && !recording) {
+      start(request.meetingTitle).catch((err) => console.error('Failed to start recording from Teams prompt:', err));
+    } else if (request.action === 'stop') {
+      // Rust only requests a stop while a recording is active; the local
+      // state may not have synced yet when this page has just mounted.
+      stop().catch((err) => console.error('Failed to stop recording from Teams prompt:', err));
+    }
+  }), []);
 
   // Recovery hook
   const {
