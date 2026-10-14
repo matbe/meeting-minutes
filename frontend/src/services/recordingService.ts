@@ -230,6 +230,29 @@ export class RecordingService {
   }
 
   /**
+   * Listen for system-device-switched event (mid-recording system audio
+   * hot-swap succeeded, e.g. following the speaker Teams uses)
+   * @param callback - Function to call when system audio is switched
+   * @returns Promise that resolves to unlisten function
+   */
+  async onSystemDeviceSwitched(callback: (payload: { device_name: string }) => void): Promise<UnlistenFn> {
+    return listen<{ device_name: string }>('system-device-switched', (event) => {
+      callback(event.payload);
+    });
+  }
+
+  /**
+   * Listen for system-swap-failed event (mid-recording system audio hot-swap failed)
+   * @param callback - Function to call when the system audio swap fails
+   * @returns Promise that resolves to unlisten function
+   */
+  async onSystemSwapFailed(callback: (payload: { error: string; device_name: string }) => void): Promise<UnlistenFn> {
+    return listen<{ error: string; device_name: string }>('system-swap-failed', (event) => {
+      callback(event.payload);
+    });
+  }
+
+  /**
    * Listen for mic-recovery-exhausted event (mid-recording mic recovery gave up
    * after repeated failures)
    * @param callback - Function to call when mic recovery is exhausted

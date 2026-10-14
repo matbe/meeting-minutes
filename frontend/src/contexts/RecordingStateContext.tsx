@@ -256,6 +256,8 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
     let unlistenFailed: (() => void) | undefined;
     let unlistenMicUnavailable: (() => void) | undefined;
     let unlistenExhausted: (() => void) | undefined;
+    let unlistenSystemSwitched: (() => void) | undefined;
+    let unlistenSystemFailed: (() => void) | undefined;
 
     const setup = async () => {
       try {
@@ -312,6 +314,28 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
         });
         if (cancelled) { fnExhausted(); return; }
         unlistenExhausted = fnExhausted;
+
+        const fnSystemSwitched = await recordingService.onSystemDeviceSwitched(({ device_name }) => {
+          console.log('[RecordingStateContext] system-device-switched →', device_name);
+          toast.info(
+            `System audio switched to ${device_name} for this meeting.`,
+            { duration: 6000 }
+          );
+        });
+        if (cancelled) { fnSystemSwitched(); return; }
+        unlistenSystemSwitched = fnSystemSwitched;
+
+        const fnSystemFailed = await recordingService.onSystemSwapFailed(({ error, device_name }) => {
+          console.error('[RecordingStateContext] system-swap-failed →', device_name, error);
+          if (isRecordingRef.current) {
+            toast.error(
+              `Could not switch system audio to ${device_name}: ${error}`,
+              { duration: 8000 }
+            );
+          }
+        });
+        if (cancelled) { fnSystemFailed(); return; }
+        unlistenSystemFailed = fnSystemFailed;
       } catch (e) {
         console.error('[RecordingStateContext] Failed to set up hot-swap listeners:', e);
       }
@@ -325,6 +349,8 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
       unlistenFailed?.();
       unlistenMicUnavailable?.();
       unlistenExhausted?.();
+      unlistenSystemSwitched?.();
+      unlistenSystemFailed?.();
     };
   }, []);
 

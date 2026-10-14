@@ -468,6 +468,16 @@ impl AudioStreamManager {
         self.microphone_stream = Some(stream);
     }
 
+    /// System-audio counterpart of `take_mic_stream`; the mic keeps running.
+    pub fn take_system_stream(&mut self) -> Option<AudioStream> {
+        self.system_stream.take()
+    }
+
+    /// Set a new system audio stream (used after hot-swap creation).
+    pub fn set_system_stream(&mut self, stream: AudioStream) {
+        self.system_stream = Some(stream);
+    }
+
     /// Get stream count
     pub fn active_stream_count(&self) -> usize {
         let mut count = 0;

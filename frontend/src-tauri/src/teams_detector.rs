@@ -134,6 +134,10 @@ pub struct DetectorInner {
     /// Microphone and speaker Teams is using for the current call.
     pub mic_device: Option<String>,
     pub speaker_device: Option<String>,
+    /// Consecutive polls the devices above have stayed the same.
+    devices_stable_polls: u32,
+    /// Devices last handed to the recording to follow.
+    followed_devices: Option<(Option<String>, Option<String>)>,
     consecutive_detected: u32,
     consecutive_absent: u32,
     overlay: Option<OverlayMode>,
@@ -152,6 +156,8 @@ impl Default for DetectorInner {
             meeting_rect: None,
             mic_device: None,
             speaker_device: None,
+            devices_stable_polls: 0,
+            followed_devices: None,
             consecutive_detected: 0,
             consecutive_absent: 0,
             overlay: None,
@@ -730,6 +736,8 @@ impl DetectorInner {
         self.meeting_rect = None;
         self.mic_device = None;
         self.speaker_device = None;
+        self.devices_stable_polls = 0;
+        self.followed_devices = None;
         self.consecutive_detected = 0;
         self.consecutive_absent = 0;
     }
@@ -811,6 +819,7 @@ impl DetectorInner {
         }
         self.mic_device = mic;
         self.speaker_device = speaker;
+        self.devices_stable_polls = 0;
         if self.state == TeamsDetectionState::InMeeting {
             log::info!(
                 "Teams audio devices changed (microphone: {}, speaker: {})",
@@ -822,6 +831,26 @@ impl DetectorInner {
                 serde_json::json!({ "mic_device": self.mic_device, "speaker_device": self.speaker_device }),
             );
         }
+    }
+
+    /// Devices a recording should switch to, once per change: during a call,
+    /// after Teams' devices have been stable for `FOLLOW_STABLE_POLLS` polls
+    /// (Teams briefly holds two devices at the pre-join screen and while
+    /// switching).
+    fn follow_request(&mut self, recording: bool) -> Option<(Option<String>, Option<String>)> {
+        if !recording {
+            self.followed_devices = None;
+            return None;
+        }
+        if self.state != TeamsDetectionState::InMeeting || self.devices_stable_polls < FOLLOW_STABLE_POLLS {
+            return None;
+        }
+        let devices = (self.mic_device.clone(), self.speaker_device.clone());
+        if self.followed_devices.as_ref() == Some(&devices) {
+            return None;
+        }
+        self.followed_devices = Some(devices.clone());
+        Some(devices)
     }
 
     fn in_cooldown(&self) -> bool {
@@ -842,6 +871,7 @@ impl DetectorInner {
                     self.meeting_rect = d.rect;
                 }
                 self.update_devices(app, d.mic_device, d.speaker_device);
+                self.devices_stable_polls = self.devices_stable_polls.saturating_add(1);
                 match self.state {
                     TeamsDetectionState::InMeeting => {}
                     TeamsDetectionState::MeetingEnding => {
@@ -921,6 +951,9 @@ const POLL_INTERVAL_SECS: u64 = 2;
 const START_DEBOUNCE: u32 = 2;
 /// Consecutive polls without a call before a meeting is considered over.
 const END_DEBOUNCE: u32 = 2;
+/// Consecutive polls Teams' devices must stay the same before a recording
+/// follows them.
+const FOLLOW_STABLE_POLLS: u32 = 2;
 /// Seconds to wait after a meeting ends before allowing new detection.
 /// Prevents post-meeting Teams screens (summary, feedback) from being
 /// falsely detected as a new meeting by the window-title fallback.
@@ -935,7 +968,15 @@ async fn poll_loop<R: Runtime>(app: AppHandle<R>, state: Arc<RwLock<DetectorInne
             .unwrap_or(None);
         let recording = crate::audio::recording_commands::is_recording().await;
 
-        state.write().await.step(&app, detection, recording);
+        let follow = {
+            let mut inner = state.write().await;
+            inner.step(&app, detection, recording);
+            inner.follow_request(recording)
+        };
+        // Recordings set to "Use Teams setting" move to Teams' devices.
+        if let Some((mic, speaker)) = follow {
+            crate::audio::recording_commands::follow_teams_devices(&app, mic, speaker);
+        }
     }
 }
 

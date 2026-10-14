@@ -11,6 +11,10 @@ use log::error;
 #[cfg(target_os = "macos")]
 use crate::audio::capture::AudioCaptureBackend;
 
+/// Device preference value meaning "use the device Teams uses" ("Use Teams
+/// setting" in the UI). Real device values always end in "(input)"/"(output)".
+pub const TEAMS_DEVICE: &str = "teams";
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct RecordingPreferences {
     pub save_folder: PathBuf,

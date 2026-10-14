@@ -170,11 +170,11 @@ pub struct AudioDeviceMonitor {
     /// Wakes the monitor loop instantly when Core Audio reports a device
     /// change (macOS); never signaled on other platforms.
     device_change_notify: Arc<tokio::sync::Notify>,
-    /// Mailbox for hot-swap device updates. When a mic hot-swap completes,
-    /// the new device names are written here. The monitor loop reads it on
-    /// its next poll cycle and updates its tracked device list.
-    /// Format: (new_mic_name, optional_new_system_name)
-    device_update_mailbox: Arc<std::sync::Mutex<Option<(String, Option<String>)>>>,
+    /// Mailbox for hot-swap device updates. When a hot-swap completes, the
+    /// new device names are written here. The monitor loop reads it on its
+    /// next poll cycle and updates its tracked device list.
+    /// Format: (optional_new_mic_name, optional_new_system_name)
+    device_update_mailbox: Arc<std::sync::Mutex<Option<(Option<String>, Option<String>)>>>,
 }
 
 impl AudioDeviceMonitor {
@@ -202,8 +202,20 @@ impl AudioDeviceMonitor {
     /// both entries go stale). The monitor loop picks this up on its next
     /// poll cycle.
     pub fn notify_mic_swapped(&self, new_mic_name: String, new_system_name: Option<String>) {
+        self.notify_swapped(Some(new_mic_name), new_system_name);
+    }
+
+    /// Notify the monitor that system audio has been hot-swapped.
+    pub fn notify_system_swapped(&self, new_system_name: String) {
+        self.notify_swapped(None, Some(new_system_name));
+    }
+
+    /// Merge into a pending update so a mic and a system swap in the same
+    /// poll cycle don't overwrite each other.
+    fn notify_swapped(&self, new_mic_name: Option<String>, new_system_name: Option<String>) {
         if let Ok(mut mailbox) = self.device_update_mailbox.lock() {
-            *mailbox = Some((new_mic_name, new_system_name));
+            let (mic, system) = mailbox.take().unwrap_or((None, None));
+            *mailbox = Some((new_mic_name.or(mic), new_system_name.or(system)));
         }
     }
 
@@ -274,7 +286,7 @@ impl AudioDeviceMonitor {
         event_sender: mpsc::UnboundedSender<DeviceEvent>,
         stop_signal: Arc<tokio::sync::Notify>,
         device_change_notify: Arc<tokio::sync::Notify>,
-        device_update_mailbox: Arc<std::sync::Mutex<Option<(String, Option<String>)>>>,
+        device_update_mailbox: Arc<std::sync::Mutex<Option<(Option<String>, Option<String>)>>>,
     ) {
         let mut last_device_list = Vec::new();
         let check_interval = Duration::from_secs(2); // Poll every 2 seconds
@@ -318,8 +330,10 @@ impl AudioDeviceMonitor {
                     for dev in &mut monitored_devices {
                         match dev.device_type {
                             DeviceMonitorType::Microphone => {
-                                info!("[DEVICE_MONITOR] Updated tracked mic: '{}' → '{}' (hot-swap)", dev.name, new_mic_name);
-                                *dev = MonitoredDevice::new(new_mic_name.clone(), dev.device_type.clone());
+                                if let Some(ref mic_name) = new_mic_name {
+                                    info!("[DEVICE_MONITOR] Updated tracked mic: '{}' → '{}' (hot-swap)", dev.name, mic_name);
+                                    *dev = MonitoredDevice::new(mic_name.clone(), dev.device_type.clone());
+                                }
                             }
                             DeviceMonitorType::SystemAudio => {
                                 if let Some(ref sys_name) = new_system_name {

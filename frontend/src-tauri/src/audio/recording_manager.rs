@@ -598,6 +598,20 @@ impl RecordingManager {
         self.state.set_microphone_device(device);
     }
 
+    /// Take the system audio stream OUT for hot-swap; the mic keeps running.
+    pub fn take_system_stream_for_swap(&mut self) -> Option<super::stream::AudioStream> {
+        self.stream_manager.take_system_stream()
+    }
+
+    /// Set new system audio stream and update device state after hot-swap.
+    pub fn set_system_stream_after_swap(&mut self, stream: super::stream::AudioStream, device: Arc<AudioDevice>) {
+        self.stream_manager.set_system_stream(stream);
+        if let Some(ref monitor) = self.device_monitor {
+            monitor.notify_system_swapped(device.name.clone());
+        }
+        self.state.set_system_device(device);
+    }
+
     /// Get reference to recording state for external access
     pub fn get_state(&self) -> &Arc<RecordingState> {
         &self.state

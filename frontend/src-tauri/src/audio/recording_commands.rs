@@ -21,6 +21,7 @@ use super::{
     RecordingManager,
 };
 use super::device_monitor::{DeviceEvent, DeviceMonitorType};
+use super::recording_preferences::TEAMS_DEVICE;
 
 // Import transcription modules
 use super::transcription::{
@@ -366,6 +367,9 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
             }
         };
 
+    let (preferred_mic_name, preferred_system_name) =
+        resolve_teams_choice(&app, preferred_mic_name, preferred_system_name).await;
+
     #[cfg(not(target_os = "macos"))]
     let microphone_device = resolve_mic_or_default(&app, preferred_mic_name.as_deref());
 
@@ -541,6 +545,9 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     app.emit("recording-starting", serde_json::json!({
         "message": "Recording initialization started"
     })).map_err(|e| e.to_string())?;
+
+    let (mic_device_name, system_device_name) =
+        resolve_teams_choice(&app, mic_device_name, system_device_name).await;
 
     #[cfg(not(target_os = "macos"))]
     let mic_device = resolve_mic_or_default(&app, mic_device_name.as_deref());
@@ -1049,6 +1056,8 @@ pub async fn stop_recording<R: Runtime>(
     // Set recording flag to false
     info!("🔍 Setting IS_RECORDING to false");
     IS_RECORDING.store(false, Ordering::SeqCst);
+    FOLLOW_TEAMS_MIC.store(false, Ordering::SeqCst);
+    FOLLOW_TEAMS_SYSTEM.store(false, Ordering::SeqCst);
     // IS_RECORDING_STOPPING is cleared by _stopping_guard on scope exit.
 
     // Step 4.5: Prepare metadata for frontend (NO database save)
@@ -1288,14 +1297,19 @@ const MAX_MIC_FALLBACK_ATTEMPTS: u32 = 3;
 /// Perform mic hot-swap using phased locking — never holds RECORDING_MANAGER during I/O
 /// except the brief mic-stream stop in Phase 1.
 /// If CPAL hangs during stream creation, only this task blocks; stop flow stays unblocked.
+///
+/// `retarget_system`: also point the device monitor's system-audio entry at
+/// the current default output (disconnect fallback, where a BT device dies as
+/// mic and speaker together). False when only the mic is meant to change.
 async fn perform_mic_hot_swap_task<R: Runtime>(
     new_device_name: String,
     session: &Arc<super::RecordingState>,
     app: AppHandle<R>,
+    retarget_system: bool,
 ) -> Result<(), String> {
     info!("[HOT_SWAP] Starting mic hot-swap to '{}'", new_device_name);
 
-    match do_mic_swap(&new_device_name, session).await {
+    match do_mic_swap(&new_device_name, session, retarget_system).await {
         Ok(()) => {
             info!("[HOT_SWAP] Mic switched to '{}'", new_device_name);
             let _ = app.emit("mic-device-switched", serde_json::json!({
@@ -1310,7 +1324,7 @@ async fn perform_mic_hot_swap_task<R: Runtime>(
             warn!("[HOT_SWAP] First attempt failed: {} — retrying in 500ms", e);
             tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
 
-            match do_mic_swap(&new_device_name, session).await {
+            match do_mic_swap(&new_device_name, session, retarget_system).await {
                 Ok(()) => {
                     info!("[HOT_SWAP] Mic switched to '{}' on retry", new_device_name);
                     let _ = app.emit("mic-device-switched", serde_json::json!({
@@ -1334,7 +1348,11 @@ async fn perform_mic_hot_swap_task<R: Runtime>(
 }
 
 /// Phased mic swap — lock is never held during async I/O.
-async fn do_mic_swap(device_name: &str, session: &Arc<super::RecordingState>) -> Result<(), String> {
+async fn do_mic_swap(
+    device_name: &str,
+    session: &Arc<super::RecordingState>,
+    retarget_system: bool,
+) -> Result<(), String> {
     // Phase 1: Lock briefly — verify identity, take old stream OUT (no teardown under lock)
     let old_mic = {
         let mut guard = RECORDING_MANAGER.lock().unwrap();
@@ -1384,7 +1402,11 @@ async fn do_mic_swap(device_name: &str, session: &Arc<super::RecordingState>) ->
 
     // Resolve the current default output OUTSIDE the lock — a CoreAudio stall here
     // must not block stop_recording (which needs RECORDING_MANAGER). (P1 #1)
-    let system_name = default_output_device().ok().map(|d| d.name);
+    let system_name = if retarget_system {
+        default_output_device().ok().map(|d| d.name)
+    } else {
+        None
+    };
 
     // Phase 3: Lock briefly — install ONLY if still the same session
     {
@@ -1406,6 +1428,232 @@ async fn do_mic_swap(device_name: &str, session: &Arc<super::RecordingState>) ->
     Ok(())
 }
 
+// ============================================================================
+// TEAMS DEVICE FOLLOWING
+// ============================================================================
+
+// Set at recording start when the mic / system audio preference is "Use Teams
+// setting": the Teams detector may then move that stream to the device Teams
+// uses for the rest of the recording.
+static FOLLOW_TEAMS_MIC: AtomicBool = AtomicBool::new(false);
+static FOLLOW_TEAMS_SYSTEM: AtomicBool = AtomicBool::new(false);
+
+// System-audio counterpart of MIC_SWAP_IN_PROGRESS.
+static SYSTEM_SWAP_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+/// Holds a swap-in-progress flag; clears it on drop.
+struct SwapFlagGuard(&'static AtomicBool);
+
+impl SwapFlagGuard {
+    fn try_take(flag: &'static AtomicBool) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| SwapFlagGuard(flag))
+    }
+}
+
+impl Drop for SwapFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Replace a "Use Teams setting" preference with the device Teams uses right
+/// now, or `None` (the default device) when Teams isn't in a call, and record
+/// for this recording which streams follow Teams.
+async fn resolve_teams_choice<R: Runtime>(
+    app: &AppHandle<R>,
+    mic: Option<String>,
+    system: Option<String>,
+) -> (Option<String>, Option<String>) {
+    let follow_mic = mic.as_deref() == Some(TEAMS_DEVICE);
+    let follow_system = system.as_deref() == Some(TEAMS_DEVICE);
+    FOLLOW_TEAMS_MIC.store(follow_mic, Ordering::SeqCst);
+    FOLLOW_TEAMS_SYSTEM.store(follow_system, Ordering::SeqCst);
+    if !follow_mic && !follow_system {
+        return (mic, system);
+    }
+
+    let (teams_mic, teams_speaker) = match app.try_state::<crate::teams_detector::TeamsDetectorState>() {
+        Some(state) => {
+            let inner = state.get_lock().read().await;
+            (inner.mic_device.clone(), inner.speaker_device.clone())
+        }
+        None => (None, None),
+    };
+
+    let mic = if follow_mic {
+        info!(
+            "🎤 Microphone follows Teams: {}",
+            teams_mic.as_deref().unwrap_or("no Teams call, using the default")
+        );
+        teams_mic.map(|name| format!("{} (input)", name))
+    } else {
+        mic
+    };
+    let system = if follow_system {
+        info!(
+            "🔊 System audio follows Teams: {}",
+            teams_speaker.as_deref().unwrap_or("no Teams call, using the default")
+        );
+        teams_speaker.map(|name| format!("{} (output)", name))
+    } else {
+        system
+    };
+    (mic, system)
+}
+
+/// Move the streams that follow Teams to the devices Teams uses. Called by the
+/// Teams detector when Teams' devices have settled during a call; does nothing
+/// for recordings started with fixed devices.
+pub fn follow_teams_devices<R: Runtime>(app: &AppHandle<R>, mic: Option<String>, speaker: Option<String>) {
+    let mic = mic.filter(|_| FOLLOW_TEAMS_MIC.load(Ordering::SeqCst));
+    let speaker = speaker.filter(|_| FOLLOW_TEAMS_SYSTEM.load(Ordering::SeqCst));
+    if (mic.is_none() && speaker.is_none()) || !recording_live() {
+        return;
+    }
+    let Some(session) = RECORDING_MANAGER
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|m| m.get_state().clone())
+    else {
+        return;
+    };
+    let app = app.clone();
+
+    tokio::spawn(async move {
+        if let Some(name) = mic {
+            let current = session.get_microphone_device().map(|d| d.name.clone());
+            if current.as_deref() != Some(name.as_str()) {
+                match SwapFlagGuard::try_take(&MIC_SWAP_IN_PROGRESS) {
+                    Some(_guard) => {
+                        info!("[TEAMS_FOLLOW] Teams uses microphone '{}' (recording: {:?})", name, current);
+                        let failed = perform_mic_hot_swap_task(name, &session, app.clone(), false).await.is_err();
+                        // Don't leave the recording without a microphone.
+                        if let Some(previous) = current.filter(|_| failed && session_live(&session)) {
+                            let _ = perform_mic_hot_swap_task(previous, &session, app.clone(), false).await;
+                        }
+                    }
+                    None => info!("[TEAMS_FOLLOW] Mic swap already in progress — not following Teams to '{}'", name),
+                }
+            }
+        }
+
+        if let Some(name) = speaker {
+            let current = session.get_system_device().map(|d| d.name.clone());
+            if current.as_deref() != Some(name.as_str()) {
+                match SwapFlagGuard::try_take(&SYSTEM_SWAP_IN_PROGRESS) {
+                    Some(_guard) => {
+                        info!("[TEAMS_FOLLOW] Teams uses speaker '{}' (recording: {:?})", name, current);
+                        let failed = perform_system_hot_swap_task(name, &session, app.clone()).await.is_err();
+                        // Don't leave the recording without system audio.
+                        if let Some(previous) = current.filter(|_| failed && session_live(&session)) {
+                            let _ = perform_system_hot_swap_task(previous, &session, app.clone()).await;
+                        }
+                    }
+                    None => info!("[TEAMS_FOLLOW] System audio swap already in progress — not following Teams to '{}'", name),
+                }
+            }
+        }
+    });
+}
+
+/// System-audio counterpart of `perform_mic_hot_swap_task`: swap, retry once,
+/// and report the result to the frontend.
+async fn perform_system_hot_swap_task<R: Runtime>(
+    new_device_name: String,
+    session: &Arc<super::RecordingState>,
+    app: AppHandle<R>,
+) -> Result<(), String> {
+    info!("[HOT_SWAP] Starting system audio hot-swap to '{}'", new_device_name);
+
+    let mut result = do_system_swap(&new_device_name, session).await;
+    if let Err(e) = &result {
+        if session_live(session) {
+            warn!("[HOT_SWAP] First system audio attempt failed: {} — retrying in 500ms", e);
+            tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+            result = do_system_swap(&new_device_name, session).await;
+        }
+    }
+
+    match &result {
+        Ok(()) => {
+            info!("[HOT_SWAP] System audio switched to '{}'", new_device_name);
+            let _ = app.emit("system-device-switched", serde_json::json!({
+                "device_name": new_device_name
+            }));
+        }
+        Err(e) => {
+            error!("[HOT_SWAP] System audio swap failed: {}", e);
+            if session_live(session) {
+                let _ = app.emit("system-swap-failed", serde_json::json!({
+                    "error": e,
+                    "device_name": new_device_name
+                }));
+            }
+        }
+    }
+    result
+}
+
+/// Phased system audio swap, same locking rules as `do_mic_swap`.
+async fn do_system_swap(device_name: &str, session: &Arc<super::RecordingState>) -> Result<(), String> {
+    // Phase 1: Lock briefly — verify identity, take old stream OUT
+    let old_system = {
+        let mut guard = RECORDING_MANAGER.lock().unwrap();
+        let manager = guard.as_mut().ok_or_else(|| "Recording manager not available".to_string())?;
+        if !manager.is_recording() {
+            return Err("Recording stopped — aborting system audio hot-swap".to_string());
+        }
+        if !Arc::ptr_eq(manager.get_state(), session) {
+            return Err("Session changed before hot-swap — aborting".to_string());
+        }
+        manager.take_system_stream_for_swap()
+    }; // lock released
+
+    if let Some(s) = old_system {
+        if let Err(e) = s.stop() {
+            warn!("[HOT_SWAP] Failed to stop old system audio stream (proceeding): {}", e);
+        }
+    }
+
+    // Phase 2: Async I/O WITHOUT lock
+    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+
+    let device_arc = std::sync::Arc::new(super::AudioDevice::new(
+        device_name.to_string(),
+        super::DeviceType::Output,
+    ));
+
+    info!("[HOT_SWAP] Creating new system audio stream for '{}' (lock released)", device_name);
+    let new_stream = super::stream::AudioStream::create(
+        device_arc.clone(),
+        session.clone(),
+        super::recording_state::DeviceType::System,
+        None,
+    ).await.map_err(|e| format!("Failed to create system audio stream: {}", e))?;
+
+    // Phase 3: Lock briefly — install ONLY if still the same session
+    {
+        let mut guard = RECORDING_MANAGER.lock().unwrap();
+        match guard.as_mut() {
+            Some(manager) if Arc::ptr_eq(manager.get_state(), session) => {
+                manager.set_system_stream_after_swap(new_stream, device_arc);
+                info!("[HOT_SWAP] System audio hot-swap to '{}' completed", device_name);
+            }
+            Some(_) => {
+                return Err("Session changed during hot-swap — discarding stale system audio stream".to_string());
+            }
+            None => {
+                return Err("Recording manager gone during hot-swap".to_string());
+            }
+        }
+    } // lock released
+
+    Ok(())
+}
+
 /// Background processor for device monitor events during a recording session.
 ///
 /// The ONLY mid-recording mic switch that is allowed is the fallback from a
@@ -1413,6 +1661,10 @@ async fn do_mic_swap(device_name: &str, session: &Arc<super::RecordingState>) ->
 /// DeviceDisconnected event. Any other device event is explicitly ignored —
 /// recording stays on whatever device was picked at start time until the
 /// meeting ends.
+///
+/// Exception: a recording whose devices are set to "Use Teams setting" follows
+/// the devices Teams uses (`follow_teams_devices`, driven by the Windows-only
+/// Teams detector).
 ///
 /// Rationale: auto-swapping to a freshly-connected BT device during recording
 /// triggers a reliable hang inside cpal's stream creation on macOS. Locking
@@ -1672,7 +1924,7 @@ async fn trigger_mic_fallback_to_default<R: Runtime>(
     // perform_mic_hot_swap_task performs its own retry-once logic on failure
     // and emits the mic-device-switched / mic-swap-failed events, so we can
     // just delegate here. It does NOT touch MIC_SWAP_IN_PROGRESS internally.
-    match perform_mic_hot_swap_task(fallback_name.clone(), &session, app.clone()).await {
+    match perform_mic_hot_swap_task(fallback_name.clone(), &session, app.clone(), true).await {
         Ok(()) => {
             info!(
                 "[MIC_FALLBACK] Fallback complete: now recording via '{}'",

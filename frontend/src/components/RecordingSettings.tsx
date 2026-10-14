@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { Switch } from '@/components/ui/switch';
 import { FolderOpen } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
-import { DeviceSelection, SelectedDevices } from '@/components/DeviceSelection';
+import { DeviceSelection, SelectedDevices, TEAMS_DEVICE } from '@/components/DeviceSelection';
 import Analytics from '@/lib/analytics';
 import { toast } from 'sonner';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
@@ -137,8 +137,10 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
       onSave?.(prefs);
 
       // Show success toast with device details
-      const micDevice = prefs.preferred_mic_device || 'Default';
-      const systemDevice = prefs.preferred_system_device || 'Default';
+      const label = (device: string | null) =>
+        device === TEAMS_DEVICE ? 'Teams setting' : device || 'Default';
+      const micDevice = label(prefs.preferred_mic_device);
+      const systemDevice = label(prefs.preferred_system_device);
       toast.success("Device preferences saved", {
         description: `Microphone: ${micDevice}, System Audio: ${systemDevice}`
       });
@@ -250,7 +252,7 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
               aria-live="polite"
               className="text-sm text-amber-700 bg-amber-50 border border-amber-200 rounded-md p-2 mb-4"
             >
-              Device selection is locked while a recording is in progress. Connecting a new device mid-recording will not switch to it. Stop the current meeting to change devices.
+              Device selection is locked while a recording is in progress. Connecting a new device mid-recording will not switch to it, except for devices set to Use Teams setting, which follow Teams. Stop the current meeting to change devices.
             </p>
           )}
 

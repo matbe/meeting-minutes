@@ -13,6 +13,9 @@ export interface AudioDevice {
   device_type: 'Input' | 'Output';
 }
 
+/** Device value meaning "use the device Teams uses" (Rust: TEAMS_DEVICE). */
+export const TEAMS_DEVICE = 'teams';
+
 export interface SelectedDevices {
   micDevice: string | null;
   systemDevice: string | null;
@@ -45,6 +48,7 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
   const [audioLevels, setAudioLevels] = useState<Map<string, AudioLevelData>>(new Map());
   const [isMonitoring, setIsMonitoring] = useState(false);
   const [showLevels, setShowLevels] = useState(false);
+  const [teamsSupported, setTeamsSupported] = useState(false);
 
   // Filter devices by type
   const inputDevices = devices.filter(device => device.device_type === 'Input');
@@ -69,6 +73,13 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
   // Load devices on component mount
   useEffect(() => {
     fetchDevices();
+  }, []);
+
+  // "Use Teams setting" needs the Teams detector (Windows only)
+  useEffect(() => {
+    invoke<{ supported: boolean }>('get_teams_detection_status')
+      .then((status) => setTeamsSupported(status.supported))
+      .catch(() => setTeamsSupported(false));
   }, []);
 
   // Auto-select the default when a previously-selected device is no longer
@@ -103,6 +114,7 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
     // enumeration doesn't wipe a valid selection.
     if (
       selectedDevices.micDevice &&
+      selectedDevices.micDevice !== TEAMS_DEVICE &&
       inputs.length > 0 &&
       !inputs.some(d => `${d.name} (input)` === selectedDevices.micDevice)
     ) {
@@ -111,6 +123,7 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
     }
     if (
       selectedDevices.systemDevice &&
+      selectedDevices.systemDevice !== TEAMS_DEVICE &&
       outputs.length > 0 &&
       !outputs.some(d => `${d.name} (output)` === selectedDevices.systemDevice)
     ) {
@@ -181,6 +194,8 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
     let category = 'wired';
     if (deviceName === 'default') {
       category = 'default';
+    } else if (deviceName === TEAMS_DEVICE) {
+      category = 'teams';
     } else if (nameLower.includes('airpods')) {
       category = 'airpods';
     } else if (isBluetooth) {
@@ -330,6 +345,9 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="default">Default Microphone</SelectItem>
+              {(teamsSupported || selectedDevices.micDevice === TEAMS_DEVICE) && (
+                <SelectItem value={TEAMS_DEVICE}>Use Teams setting</SelectItem>
+              )}
               {inputDevices.map((device) => (
                 <SelectItem
                   key={device.name}
@@ -342,6 +360,11 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
           </Select>
           {inputDevices.length === 0 && (
             <p className="text-xs text-gray-500">No microphone devices found</p>
+          )}
+          {selectedDevices.micDevice === TEAMS_DEVICE && (
+            <p className="text-xs text-gray-500">
+              Records from the microphone Teams uses and switches with it during a call. Outside a Teams call the default microphone is used. Requires Teams meeting detection.
+            </p>
           )}
 
           {/* Audio Level Meters for Input Devices */}
@@ -399,6 +422,9 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="default">Default System Audio</SelectItem>
+              {(teamsSupported || selectedDevices.systemDevice === TEAMS_DEVICE) && (
+                <SelectItem value={TEAMS_DEVICE}>Use Teams setting</SelectItem>
+              )}
               {outputDevices.map((device) => (
                 <SelectItem
                   key={device.name}
@@ -412,6 +438,11 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
 
           {outputDevices.length === 0 && (
             <p className="text-xs text-gray-500">No system audio devices found</p>
+          )}
+          {selectedDevices.systemDevice === TEAMS_DEVICE && (
+            <p className="text-xs text-gray-500">
+              Records from the speaker Teams uses and switches with it during a call. Outside a Teams call the default output is used. Requires Teams meeting detection.
+            </p>
           )}
 
           {/* Backend Selection - available on all platforms */}
