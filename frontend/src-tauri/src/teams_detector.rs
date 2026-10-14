@@ -107,9 +107,12 @@ struct WindowRect {
 struct Detection {
     title: Option<String>,
     rect: Option<WindowRect>,
-    /// True when the call was confirmed by Teams holding the microphone,
+    /// True when the call was confirmed by Teams capturing audio,
     /// false when it was inferred from window titles only.
-    from_mic: bool,
+    from_audio: bool,
+    /// Microphone and speaker Teams is using, when known.
+    mic_device: Option<String>,
+    speaker_device: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -128,6 +131,9 @@ pub struct DetectorInner {
     last_ended_at: Option<chrono::DateTime<chrono::Utc>>,
     /// Where the meeting window is, so the overlay opens on the same monitor.
     meeting_rect: Option<WindowRect>,
+    /// Microphone and speaker Teams is using for the current call.
+    pub mic_device: Option<String>,
+    pub speaker_device: Option<String>,
     consecutive_detected: u32,
     consecutive_absent: u32,
     overlay: Option<OverlayMode>,
@@ -144,6 +150,8 @@ impl Default for DetectorInner {
             meeting_started_at: None,
             last_ended_at: None,
             meeting_rect: None,
+            mic_device: None,
+            speaker_device: None,
             consecutive_detected: 0,
             consecutive_absent: 0,
             overlay: None,
@@ -163,8 +171,17 @@ mod win {
     use std::collections::HashSet;
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
-    use windows::core::{PCWSTR, PWSTR};
+    use windows::core::{Interface, PCWSTR, PWSTR};
+    use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
     use windows::Win32::Foundation::{BOOL, ERROR_SUCCESS, HWND, LPARAM, RECT, TRUE};
+    use windows::Win32::Media::Audio::{
+        eCapture, eRender, AudioSessionStateActive, EDataFlow, IAudioSessionControl2,
+        IAudioSessionManager2, IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
+        STGM_READ,
+    };
     use windows::Win32::System::Registry::{
         RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER,
         KEY_READ, RRF_RT_REG_QWORD,
@@ -373,6 +390,8 @@ mod win {
     /// Whether Teams currently holds the microphone, based on the Windows
     /// privacy usage records (the same data behind the taskbar mic icon).
     /// `None` when Windows has no microphone record for Teams at all.
+    /// Some Windows builds stop updating these records, so only a positive
+    /// answer is trusted.
     pub fn teams_mic_in_use() -> Option<bool> {
         let mut keys: Vec<String> = subkey_names(HKEY_CURRENT_USER, MIC_CONSENT_KEY)
             .into_iter()
@@ -405,6 +424,80 @@ mod win {
         }
         found.then_some(false)
     }
+
+    /// Devices on which Teams has an active audio session.
+    #[derive(Debug, Default)]
+    pub struct TeamsAudio {
+        /// Microphones Teams is capturing from. Teams opens the microphone for
+        /// the whole call (also while muted) and closes it when the call ends.
+        pub capture_devices: Vec<String>,
+        /// Speakers Teams is playing to. Also active for notification sounds,
+        /// so only used to report the device.
+        pub render_devices: Vec<String>,
+    }
+
+    /// Balances a successful `CoInitializeEx` on this thread.
+    struct ComGuard(bool);
+
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    /// Active audio sessions owned by the given processes, per device.
+    pub fn teams_audio_sessions(pids: &HashSet<u32>) -> windows::core::Result<TeamsAudio> {
+        // A thread already in another apartment can still make these calls.
+        let _com = ComGuard(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok());
+        let enumerator: IMMDeviceEnumerator =
+            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
+        Ok(TeamsAudio {
+            capture_devices: active_session_devices(&enumerator, eCapture, pids)?,
+            render_devices: active_session_devices(&enumerator, eRender, pids)?,
+        })
+    }
+
+    fn active_session_devices(
+        enumerator: &IMMDeviceEnumerator,
+        flow: EDataFlow,
+        pids: &HashSet<u32>,
+    ) -> windows::core::Result<Vec<String>> {
+        let mut names = Vec::new();
+        unsafe {
+            let devices = enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)?;
+            for i in 0..devices.GetCount()? {
+                let device = devices.Item(i)?;
+                // A device that fails to report its sessions doesn't hide the others.
+                let in_use = (|| -> windows::core::Result<bool> {
+                    let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None)?;
+                    let sessions = manager.GetSessionEnumerator()?;
+                    for s in 0..sessions.GetCount()? {
+                        let session = sessions.GetSession(s)?;
+                        if session.GetState()? != AudioSessionStateActive {
+                            continue;
+                        }
+                        let session: IAudioSessionControl2 = session.cast()?;
+                        if session.GetProcessId().is_ok_and(|pid| pids.contains(&pid)) {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                })()
+                .unwrap_or(false);
+                if in_use {
+                    let name = device
+                        .OpenPropertyStore(STGM_READ)
+                        .and_then(|store| store.GetValue(&PKEY_Device_FriendlyName))
+                        .map(|value| value.to_string())
+                        .unwrap_or_default();
+                    names.push(name);
+                }
+            }
+        }
+        Ok(names)
+    }
 }
 
 /// Check whether Teams is currently in a call.
@@ -412,11 +505,6 @@ mod win {
 fn detect_teams_meeting() -> Option<Detection> {
     use std::collections::HashSet;
     use sysinfo::System;
-
-    let mic_in_use = win::teams_mic_in_use();
-    if mic_in_use == Some(false) {
-        return None;
-    }
 
     let mut sys = System::new();
     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
@@ -432,27 +520,59 @@ fn detect_teams_meeting() -> Option<Detection> {
         })
         .map(|(pid, _)| pid.as_u32())
         .collect();
+    if teams_pids.is_empty() {
+        return None;
+    }
 
-    let windows = if teams_pids.is_empty() {
-        Vec::new()
-    } else {
-        win::find_teams_windows(&teams_pids)
-    };
+    // Teams plays some audio from its WebView2 child processes.
+    let mut audio_pids = teams_pids.clone();
+    loop {
+        let before = audio_pids.len();
+        for (pid, p) in sys.processes() {
+            if p.parent().is_some_and(|parent| audio_pids.contains(&parent.as_u32())) {
+                audio_pids.insert(pid.as_u32());
+            }
+        }
+        if audio_pids.len() == before {
+            break;
+        }
+    }
+
+    let audio = win::teams_audio_sessions(&audio_pids);
+    if let Err(e) = &audio {
+        log::debug!("Could not read Teams audio sessions: {}", e);
+    }
+    let audio = audio.ok();
+
+    let windows = win::find_teams_windows(&teams_pids);
     let meeting_window = windows.iter().find(|w| w.is_meeting);
 
-    if mic_in_use == Some(true) {
+    let in_call = match &audio {
+        Some(a) => !a.capture_devices.is_empty(),
+        None => win::teams_mic_in_use() == Some(true),
+    };
+    if in_call {
+        let audio = audio.unwrap_or_default();
         return Some(Detection {
             title: meeting_window.map(|w| win::extract_meeting_title(&w.title)),
             rect: meeting_window.or(windows.first()).and_then(|w| w.rect),
-            from_mic: true,
+            from_audio: true,
+            mic_device: audio.capture_devices.into_iter().next(),
+            speaker_device: audio.render_devices.into_iter().next(),
         });
     }
 
-    // No microphone record for Teams: fall back to window titles only.
+    // Window titles alone can stick on unknown Teams views, so they are only
+    // used when the audio sessions cannot be read.
+    if audio.is_some() {
+        return None;
+    }
     meeting_window.map(|w| Detection {
         title: Some(win::extract_meeting_title(&w.title)),
         rect: w.rect,
-        from_mic: false,
+        from_audio: false,
+        mic_device: None,
+        speaker_device: None,
     })
 }
 
@@ -608,6 +728,8 @@ impl DetectorInner {
         self.meeting_title = None;
         self.meeting_started_at = None;
         self.meeting_rect = None;
+        self.mic_device = None;
+        self.speaker_device = None;
         self.consecutive_detected = 0;
         self.consecutive_absent = 0;
     }
@@ -619,10 +741,20 @@ impl DetectorInner {
         self.consecutive_detected = 0;
 
         let title = self.meeting_title.clone();
-        log::info!("Teams meeting confirmed: {}", title.as_deref().unwrap_or("(untitled)"));
+        log::info!(
+            "Teams meeting confirmed: {} (microphone: {}, speaker: {})",
+            title.as_deref().unwrap_or("(untitled)"),
+            self.mic_device.as_deref().unwrap_or("unknown"),
+            self.speaker_device.as_deref().unwrap_or("unknown")
+        );
         let _ = app.emit(
             "teams-meeting-detected",
-            serde_json::json!({ "meeting_title": title, "detected_at": now.to_rfc3339() }),
+            serde_json::json!({
+                "meeting_title": title,
+                "detected_at": now.to_rfc3339(),
+                "mic_device": self.mic_device,
+                "speaker_device": self.speaker_device,
+            }),
         );
 
         if !recording {
@@ -670,6 +802,28 @@ impl DetectorInner {
         self.reset_meeting();
     }
 
+    /// Track the devices Teams uses; report switches made during a call.
+    fn update_devices<R: Runtime>(&mut self, app: &AppHandle<R>, mic: Option<String>, speaker: Option<String>) {
+        let mic = mic.or_else(|| self.mic_device.clone());
+        let speaker = speaker.or_else(|| self.speaker_device.clone());
+        if mic == self.mic_device && speaker == self.speaker_device {
+            return;
+        }
+        self.mic_device = mic;
+        self.speaker_device = speaker;
+        if self.state == TeamsDetectionState::InMeeting {
+            log::info!(
+                "Teams audio devices changed (microphone: {}, speaker: {})",
+                self.mic_device.as_deref().unwrap_or("unknown"),
+                self.speaker_device.as_deref().unwrap_or("unknown")
+            );
+            let _ = app.emit(
+                "teams-audio-devices-changed",
+                serde_json::json!({ "mic_device": self.mic_device, "speaker_device": self.speaker_device }),
+            );
+        }
+    }
+
     fn in_cooldown(&self) -> bool {
         self.last_ended_at
             .map(|ended| (chrono::Utc::now() - ended).num_seconds() < POST_MEETING_COOLDOWN_SECS)
@@ -687,6 +841,7 @@ impl DetectorInner {
                 if d.rect.is_some() {
                     self.meeting_rect = d.rect;
                 }
+                self.update_devices(app, d.mic_device, d.speaker_device);
                 match self.state {
                     TeamsDetectionState::InMeeting => {}
                     TeamsDetectionState::MeetingEnding => {
@@ -704,8 +859,8 @@ impl DetectorInner {
                             return;
                         }
                         // Post-meeting Teams screens look like meetings to the
-                        // title heuristic; the microphone signal has no such issue.
-                        if !d.from_mic && self.in_cooldown() {
+                        // title heuristic; the audio signal has no such issue.
+                        if !d.from_audio && self.in_cooldown() {
                             return;
                         }
                         self.consecutive_detected += 1;
@@ -879,6 +1034,8 @@ pub async fn get_teams_detection_status<R: Runtime>(
         Ok(serde_json::json!({
             "state": guard.state,
             "meeting_title": guard.meeting_title,
+            "mic_device": guard.mic_device,
+            "speaker_device": guard.speaker_device,
             "supported": true,
         }))
     }
