@@ -16,7 +16,8 @@ import { useRecordingStateSync } from '@/hooks/useRecordingStateSync';
 import { useRecordingStart } from '@/hooks/useRecordingStart';
 import { useRecordingStop } from '@/hooks/useRecordingStop';
 import { useTranscriptRecovery } from '@/hooks/useTranscriptRecovery';
-import { registerTeamsRecordingHandler } from '@/lib/teams-recording-requests';
+import { registerTeamsRecordingHandler, teamsStopOwnsPostProcessing } from '@/lib/teams-recording-requests';
+import type { StopOutcome } from '@/services/recordingService';
 import { TranscriptRecovery } from '@/components/TranscriptRecovery';
 import { indexedDBService } from '@/services/indexedDBService';
 import { toast } from 'sonner';
@@ -110,14 +111,19 @@ export default function Home() {
 
   // Teams stop: must invoke stop_recording (normally RecordingControls does this)
   const handleTeamsStopRecording = useCallback(async () => {
+    let outcome: StopOutcome | undefined;
     try {
       const dataDir = await appDataDir();
       const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
       const savePath = `${dataDir}/recording-${timestamp}.wav`;
       console.log('Teams stop: invoking stop_recording with path:', savePath);
-      await invoke('stop_recording', { args: { save_path: savePath } });
+      outcome = await invoke<StopOutcome>('stop_recording', { args: { save_path: savePath } });
     } catch (err) {
       console.error('Failed to stop recording from Teams detection:', err);
+    }
+    if (!teamsStopOwnsPostProcessing(outcome)) {
+      console.log(`Teams stop: recording was ${outcome}, post-processing is not ours`);
+      return;
     }
     await handleRecordingStopWithNotes(true);
   }, [handleRecordingStopWithNotes]);

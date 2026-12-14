@@ -4,6 +4,8 @@
  * is kept until it mounts (the bridge navigates there).
  */
 
+import type { StopOutcome } from '@/services/recordingService';
+
 export interface TeamsRecordingRequest {
   action: 'start' | 'stop';
   meetingTitle?: string;
@@ -32,4 +34,15 @@ export function registerTeamsRecordingHandler(next: Handler): () => void {
   return () => {
     if (handler === next) handler = null;
   };
+}
+
+/**
+ * Whether a Teams stop request runs the post-stop processing after its
+ * `stop_recording` call. Only the call that stopped the recording owns that
+ * work: on 'already_stopping' another stop owns it, on 'not_active' there is
+ * nothing to process. A call that failed (no outcome) still processes what
+ * was recorded.
+ */
+export function teamsStopOwnsPostProcessing(outcome: StopOutcome | undefined): boolean {
+  return outcome === undefined || outcome === 'stopped';
 }
