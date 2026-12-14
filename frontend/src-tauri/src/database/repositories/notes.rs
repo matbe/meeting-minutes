@@ -1,7 +1,7 @@
 use crate::database::models::MeetingNote;
 use chrono::Utc;
 use sqlx::SqlitePool;
-use tracing::{error, info as log_info};
+use log::{error, info as log_info};
 
 pub struct NotesRepository;
 

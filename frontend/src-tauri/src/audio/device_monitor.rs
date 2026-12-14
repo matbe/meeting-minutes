@@ -49,6 +49,7 @@ impl MonitoredDevice {
         // Heuristic: check if device name contains bluetooth-related keywords
         let is_bluetooth = name.to_lowercase().contains("airpods")
             || name.to_lowercase().contains("bluetooth")
+            || name.to_lowercase().contains("bluez")
             || name.to_lowercase().contains("wireless");
 
         Self {
@@ -173,8 +174,9 @@ pub struct AudioDeviceMonitor {
     /// Mailbox for hot-swap device updates. When a hot-swap completes, the
     /// new device names are written here. The monitor loop reads it on its
     /// next poll cycle and updates its tracked device list.
-    /// Format: (optional_new_mic_name, optional_new_system_name)
-    device_update_mailbox: Arc<std::sync::Mutex<Option<(Option<String>, Option<String>)>>>,
+    /// Format: (new_mic_name, optional_new_system_name). An empty mic name
+    /// means "microphone unchanged" (a system-audio-only swap).
+    device_update_mailbox: Arc<std::sync::Mutex<Option<(String, Option<String>)>>>,
 }
 
 impl AudioDeviceMonitor {
@@ -201,22 +203,22 @@ impl AudioDeviceMonitor {
     /// like AirPods are often both mic AND speaker — when they disconnect,
     /// both entries go stale). The monitor loop picks this up on its next
     /// poll cycle.
+    ///
+    /// The update is merged into a pending one on every platform, so a mic and
+    /// a system swap in the same poll cycle don't overwrite each other. An
+    /// empty mic name leaves the tracked microphone as it is.
     pub fn notify_mic_swapped(&self, new_mic_name: String, new_system_name: Option<String>) {
-        self.notify_swapped(Some(new_mic_name), new_system_name);
-    }
-
-    /// Notify the monitor that system audio has been hot-swapped.
-    pub fn notify_system_swapped(&self, new_system_name: String) {
-        self.notify_swapped(None, Some(new_system_name));
-    }
-
-    /// Merge into a pending update so a mic and a system swap in the same
-    /// poll cycle don't overwrite each other.
-    fn notify_swapped(&self, new_mic_name: Option<String>, new_system_name: Option<String>) {
         if let Ok(mut mailbox) = self.device_update_mailbox.lock() {
-            let (mic, system) = mailbox.take().unwrap_or((None, None));
-            *mailbox = Some((new_mic_name.or(mic), new_system_name.or(system)));
+            let pending = mailbox.get_or_insert_with(|| (String::new(), None));
+            if !new_mic_name.is_empty() { pending.0 = new_mic_name; }
+            if new_system_name.is_some() { pending.1 = new_system_name; }
         }
+    }
+
+    /// Notify the monitor that system audio has been hot-swapped; the tracked
+    /// microphone is unchanged.
+    pub fn notify_system_swapped(&self, new_system_name: String) {
+        self.notify_mic_swapped(String::new(), Some(new_system_name));
     }
 
     /// Start monitoring specified devices
@@ -286,7 +288,7 @@ impl AudioDeviceMonitor {
         event_sender: mpsc::UnboundedSender<DeviceEvent>,
         stop_signal: Arc<tokio::sync::Notify>,
         device_change_notify: Arc<tokio::sync::Notify>,
-        device_update_mailbox: Arc<std::sync::Mutex<Option<(Option<String>, Option<String>)>>>,
+        device_update_mailbox: Arc<std::sync::Mutex<Option<(String, Option<String>)>>>,
     ) {
         let mut last_device_list = Vec::new();
         let check_interval = Duration::from_secs(2); // Poll every 2 seconds
@@ -327,13 +329,24 @@ impl AudioDeviceMonitor {
             // consecutive_missing.
             if let Ok(mut mailbox) = device_update_mailbox.lock() {
                 if let Some((new_mic_name, new_system_name)) = mailbox.take() {
+                    #[cfg(target_os = "linux")]
+                    {
+                        if !new_mic_name.is_empty() && !monitored_devices.iter().any(|d| d.device_type == DeviceMonitorType::Microphone) {
+                            monitored_devices.push(MonitoredDevice::new(new_mic_name.clone(), DeviceMonitorType::Microphone));
+                        }
+                        if let Some(name) = &new_system_name {
+                            if !monitored_devices.iter().any(|d| d.device_type == DeviceMonitorType::SystemAudio) {
+                                monitored_devices.push(MonitoredDevice::new(name.clone(), DeviceMonitorType::SystemAudio));
+                            }
+                        }
+                    }
                     for dev in &mut monitored_devices {
                         match dev.device_type {
                             DeviceMonitorType::Microphone => {
-                                if let Some(ref mic_name) = new_mic_name {
-                                    info!("[DEVICE_MONITOR] Updated tracked mic: '{}' → '{}' (hot-swap)", dev.name, mic_name);
-                                    *dev = MonitoredDevice::new(mic_name.clone(), dev.device_type.clone());
-                                }
+                                // Empty name: a system-audio-only swap, the mic is unchanged.
+                                if new_mic_name.is_empty() { continue; }
+                                info!("[DEVICE_MONITOR] Updated tracked mic: '{}' → '{}' (hot-swap)", dev.name, new_mic_name);
+                                *dev = MonitoredDevice::new(new_mic_name.clone(), dev.device_type.clone());
                             }
                             DeviceMonitorType::SystemAudio => {
                                 if let Some(ref sys_name) = new_system_name {
@@ -356,7 +369,15 @@ impl AudioDeviceMonitor {
 
             // Check each monitored device
             for monitored in &mut monitored_devices {
-                let device_found = current_devices.iter().any(|d| d.name == monitored.name);
+                let device_found = current_devices.iter().any(|d| {
+                    #[cfg(target_os = "linux")]
+                    { d.name == monitored.name && d.device_type == match monitored.device_type {
+                        DeviceMonitorType::Microphone => super::devices::DeviceType::Input,
+                        DeviceMonitorType::SystemAudio => super::devices::DeviceType::Output,
+                    } }
+                    #[cfg(not(target_os = "linux"))]
+                    { d.name == monitored.name }
+                });
 
                 if device_found {
                     // Device is present
