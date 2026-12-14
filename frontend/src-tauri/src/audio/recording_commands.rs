@@ -1707,9 +1707,9 @@ impl Drop for SwapFlagGuard {
     }
 }
 
-/// Replace a "Use Teams setting" preference with the device Teams uses right
-/// now, or `None` (the default device) when Teams isn't in a call, and record
-/// for this recording which streams follow Teams.
+/// Replace a "Use Teams setting" preference with the exact ID of the device
+/// Teams uses right now, or `None` (the default device) when Teams isn't in a
+/// call, and record for this recording which streams follow Teams.
 async fn resolve_teams_choice<R: Runtime>(
     app: &AppHandle<R>,
     mic: Option<String>,
@@ -1736,7 +1736,7 @@ async fn resolve_teams_choice<R: Runtime>(
             "🎤 Microphone follows Teams: {}",
             teams_mic.as_deref().unwrap_or("no Teams call, using the default")
         );
-        teams_mic.map(|name| format!("{} (input)", name))
+        teams_mic
     } else {
         mic
     };
@@ -1745,7 +1745,7 @@ async fn resolve_teams_choice<R: Runtime>(
             "🔊 System audio follows Teams: {}",
             teams_speaker.as_deref().unwrap_or("no Teams call, using the default")
         );
-        teams_speaker.map(|name| format!("{} (output)", name))
+        teams_speaker
     } else {
         system
     };
@@ -1780,7 +1780,11 @@ pub fn follow_teams_devices<R: Runtime>(app: &AppHandle<R>, mic: Option<String>,
                         info!("[TEAMS_FOLLOW] Teams uses microphone '{}' (recording: {:?})", name, current);
                         // `expected`: the mic this swap replaces (only checked on Linux).
                         let expected = current.clone().unwrap_or_default();
-                        let failed = perform_mic_hot_swap_task(name, &expected, &session, app.clone(), false).await.is_err();
+                        let result = perform_mic_hot_swap_task(name.clone(), &expected, &session, app.clone(), false).await;
+                        if matches!(result, Ok(false)) {
+                            info!("[TEAMS_FOLLOW] Recording microphone changed meanwhile — not following Teams to '{}'", name);
+                        }
+                        let failed = result.is_err();
                         // Don't leave the recording without a microphone.
                         if let Some(previous) = current.filter(|_| failed && session_live(&session)) {
                             let _ = perform_mic_hot_swap_task(previous.clone(), &previous, &session, app.clone(), false).await;

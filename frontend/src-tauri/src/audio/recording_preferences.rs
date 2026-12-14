@@ -12,7 +12,9 @@ use log::error;
 use crate::audio::capture::AudioCaptureBackend;
 
 /// Device preference value meaning "use the device Teams uses" ("Use Teams
-/// setting" in the UI). Real device values always end in "(input)"/"(output)".
+/// setting" in the UI). It is a choice, not a device ID: it is never looked up
+/// or migrated (see `keep_teams_choices`) and is replaced by a real device
+/// when a recording starts.
 pub const TEAMS_DEVICE: &str = "teams";
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -217,7 +219,25 @@ pub(super) async fn resolve_start_devices(
     prefs.start_device_selection(mic, system, linux)
 }
 
+/// A saved "Use Teams setting" is current as it is. Without this, a preference
+/// saved before exact IDs is looked up as a device, not found, and then started
+/// as an unavailable device (system audio would record the default output).
+fn keep_teams_choices(prefs: &mut RecordingPreferences) {
+    let teams = [
+        prefs.preferred_mic_device.as_deref() == Some(TEAMS_DEVICE),
+        prefs.preferred_system_device.as_deref() == Some(TEAMS_DEVICE),
+    ];
+    for index in 0..2 {
+        if teams[index] {
+            prefs.device_selection_version[index] = 1;
+            prefs.unresolved_devices[index] = false;
+            prefs.migrated_from[index] = None;
+        }
+    }
+}
+
 async fn normalize_legacy_preferences(prefs: &mut RecordingPreferences) {
+    keep_teams_choices(prefs);
     if prefs.device_selection_version.contains(&0) {
         match super::devices::list_audio_devices().await {
             Ok(devices) => normalize_device_preferences(prefs, &devices),
@@ -640,6 +660,52 @@ mod device_preference_tests {
 
     fn mic(id: &str) -> AudioDevice {
         AudioDevice::new(id.into(), DeviceType::Input)
+    }
+
+    // "Use Teams setting" saved before exact IDs (selection version 0).
+    #[tokio::test]
+    async fn saved_teams_choice_is_kept_and_reaches_the_start_unchanged() {
+        let teams = || Some(TEAMS_DEVICE.to_string());
+        let mut prefs = RecordingPreferences::default();
+        prefs.device_selection_version = [0; 2];
+        prefs.preferred_mic_device = teams();
+        prefs.preferred_system_device = teams();
+
+        keep_teams_choices(&mut prefs);
+        // No device is called "teams": a lookup would mark both unavailable.
+        normalize_device_preferences(&mut prefs, &[mic("USB Mic")]);
+
+        assert_eq!(prefs.device_selection_version, [1; 2]);
+        assert_eq!(prefs.unresolved_devices, [false; 2]);
+        assert_eq!(prefs.migrated_from, [None, None]);
+        assert_eq!(prefs.preferred_mic_device, teams());
+        assert_eq!(prefs.preferred_system_device, teams());
+        for linux in [false, true] {
+            assert_eq!(
+                prefs.start_device_selection(teams(), teams(), linux).unwrap(),
+                (teams(), teams())
+            );
+        }
+        assert_eq!(
+            resolve_start_devices(&prefs, teams(), teams()).await.unwrap(),
+            (teams(), teams())
+        );
+    }
+
+    #[test]
+    fn teams_choice_leaves_a_legacy_device_on_the_other_role_to_migrate() {
+        let mut prefs = RecordingPreferences::default();
+        prefs.device_selection_version = [0; 2];
+        prefs.preferred_mic_device = Some("USB Mic (input)".into());
+        prefs.preferred_system_device = Some(TEAMS_DEVICE.into());
+
+        keep_teams_choices(&mut prefs);
+        assert_eq!(prefs.device_selection_version, [0, 1]);
+        normalize_device_preferences(&mut prefs, &[mic("USB Mic")]);
+
+        assert_eq!(prefs.preferred_mic_device.as_deref(), Some("USB Mic"));
+        assert_eq!(prefs.preferred_system_device.as_deref(), Some(TEAMS_DEVICE));
+        assert_eq!(prefs.device_selection_version, [1; 2]);
     }
 
     #[tokio::test]
