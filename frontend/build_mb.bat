@@ -69,23 +69,47 @@ if "!CHECK!" == "true" (
     exit /b 0
 )
 
+if "!GPU_CUDA!" == "true" (
+    REM Set CUDA arch (CUDA 12+ minimum: 75=Turing, 80/86=Ampere, 89=Ada, 90=Hopper, 100/120=Blackwell/5090)
+    set "CMAKE_CUDA_ARCHITECTURES=75;80;86;89;90;100;120"
+    set "CUDAARCHS=75;80;86;89;90;100;120"
+    set "CMAKE_CUDA_STANDARD=17"
+    set "CMAKE_CXX_STANDARD=17"
+    set "CUDAFLAGS=-std=c++17"
+)
+
+REM The summary model runs in the llama-helper sidecar, so it needs the same GPU feature as the app.
+REM It is built on every run: a helper left over from another mode would silently run on the CPU.
+set "HELPER_GPU="
+if "!GPU_CUDA!" == "true" set "HELPER_GPU=cuda"
+if "!GPU_VULKAN!" == "true" set "HELPER_GPU=vulkan"
+if "!GPU_AUTO!" == "true" (
+    for /f "delims=" %%i in ('node scripts/auto-detect-gpu.js 2^>nul') do set "HELPER_GPU=%%i"
+)
+set "HELPER_FEATURES="
+if "!HELPER_GPU!" == "cuda" set "HELPER_FEATURES=--features cuda"
+if "!HELPER_GPU!" == "vulkan" set "HELPER_FEATURES=--features vulkan"
+
 for /f "tokens=2" %%i in ('rustc -vV ^| findstr "host:"') do set TARGET_TRIPLE=%%i
 set "BINARIES_DIR=src-tauri\binaries"
-if not exist "!BINARIES_DIR!\llama-helper-!TARGET_TRIPLE!.exe" (
-    echo Building llama-helper sidecar...
-    set "HELPER_DIR=..\llama-helper"
-    if exist "!HELPER_DIR!" (
-        pushd "!HELPER_DIR!"
-        call cargo build --release
-        if !errorlevel! neq 0 (
-            echo Error: llama-helper build failed
-            popd
-            exit /b 1
-        )
-        popd
-        if not exist "!BINARIES_DIR!" mkdir "!BINARIES_DIR!"
-        copy /y "..\target\release\llama-helper.exe" "!BINARIES_DIR!\llama-helper-!TARGET_TRIPLE!.exe" >nul
-    )
+set "HELPER_DIR=..\llama-helper"
+echo Building llama-helper sidecar !HELPER_FEATURES!...
+pushd "!HELPER_DIR!"
+REM llama.cpp's bundled cpp-httplib does not compile against OpenSSL 4; the helper never uses HTTPS.
+set "CMAKE_DISABLE_FIND_PACKAGE_OpenSSL=TRUE"
+call cargo build --release !HELPER_FEATURES!
+if !errorlevel! neq 0 (
+    echo Error: llama-helper build failed
+    popd
+    exit /b 1
+)
+set "CMAKE_DISABLE_FIND_PACKAGE_OpenSSL="
+popd
+if not exist "!BINARIES_DIR!" mkdir "!BINARIES_DIR!"
+copy /y "..\target\release\llama-helper.exe" "!BINARIES_DIR!\llama-helper-!TARGET_TRIPLE!.exe" >nul
+if !errorlevel! neq 0 (
+    echo Error: could not copy llama-helper to !BINARIES_DIR!. Is Meetily still running?
+    exit /b 1
 )
 
 if "!GPU_AUTO!" == "true" (
@@ -98,12 +122,6 @@ if "!GPU_AUTO!" == "true" (
 if "!GPU_CUDA!" == "true" (
     echo Building with NVIDIA CUDA support...
     echo WARNING: This binary will REQUIRE cublas DLLs on the target machine!
-    REM Set CUDA arch (CUDA 12+ minimum: 75=Turing, 80/86=Ampere, 89=Ada, 90=Hopper, 100/120=Blackwell/5090)
-    set "CMAKE_CUDA_ARCHITECTURES=75;80;86;89;90;100;120"
-    set "CUDAARCHS=75;80;86;89;90;100;120"
-    set "CMAKE_CUDA_STANDARD=17"
-    set "CMAKE_CXX_STANDARD=17"
-    set "CUDAFLAGS=-std=c++17"
     call pnpm run tauri:build:cuda
     goto :build_done
 )
