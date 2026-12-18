@@ -4,6 +4,7 @@
  * is kept until it mounts (the bridge navigates there).
  */
 
+import type { RecordingStatus } from '@/contexts/RecordingStateContext';
 import type { StopOutcome } from '@/services/recordingService';
 
 export interface TeamsRecordingRequest {
@@ -34,6 +35,16 @@ export function registerTeamsRecordingHandler(next: Handler): () => void {
   return () => {
     if (handler === next) handler = null;
   };
+}
+
+const SAVING_STATUSES: `${RecordingStatus}`[] = ['stopping', 'processing', 'saving', 'completed'];
+
+/**
+ * Whether a start request has to wait: until the previous recording is saved
+ * and back to idle, a start would clear its transcript.
+ */
+export function teamsStartMustWait(status: `${RecordingStatus}`): boolean {
+  return SAVING_STATUSES.includes(status);
 }
 
 /**

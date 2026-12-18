@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { teamsStopOwnsPostProcessing } from '../../src/lib/teams-recording-requests';
+import { teamsStartMustWait, teamsStopOwnsPostProcessing } from '../../src/lib/teams-recording-requests';
 
 test('a Teams stop post-processes only the recording it stopped', () => {
   expect(teamsStopOwnsPostProcessing('stopped')).toBe(true);
@@ -11,4 +11,13 @@ test('a Teams stop post-processes only the recording it stopped', () => {
 
 test('a Teams stop whose stop_recording call failed still processes what was recorded', () => {
   expect(teamsStopOwnsPostProcessing(undefined)).toBe(true);
+});
+
+test('a Teams start waits while the previous recording is being saved', () => {
+  for (const status of ['stopping', 'processing', 'saving', 'completed'] as const) {
+    expect(teamsStartMustWait(status)).toBe(true);
+  }
+  for (const status of ['idle', 'starting', 'recording', 'error'] as const) {
+    expect(teamsStartMustWait(status)).toBe(false);
+  }
 });
