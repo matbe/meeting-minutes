@@ -1,14 +1,17 @@
-//! What the summarizer gets besides the transcript.
+//! What the summarizer gets: the corrected transcript and the user's notes.
 //!
 //! The inputs are read from the database, so every run (generate, regenerate,
 //! automatic) uses the same ones whatever the frontend sends.
 
-use crate::database::repositories::notes::NotesRepository;
+use crate::database::repositories::{notes::NotesRepository, vocabulary::VocabularyRepository};
+use crate::vocabulary_correction::apply_vocabulary_corrections;
 use log::{error, info};
 use sqlx::SqlitePool;
 
 /// Holds private meeting content and has no `Debug` on purpose: log lengths only.
 pub(crate) struct SummaryInputs {
+    /// The transcript with the user's vocabulary corrections, as the transcript view shows it.
+    pub transcript: String,
     /// The user's own notes as Markdown, empty when there are none.
     pub notes: String,
 }
@@ -16,6 +19,7 @@ pub(crate) struct SummaryInputs {
 pub(crate) async fn load_summary_inputs(
     pool: &SqlitePool,
     meeting_id: &str,
+    transcript: &str,
 ) -> Result<SummaryInputs, String> {
     let notes = NotesRepository::get_notes(pool, meeting_id)
         .await
@@ -27,13 +31,22 @@ pub(crate) async fn load_summary_inputs(
         .map(|markdown| markdown.trim().to_string())
         .unwrap_or_default();
 
+    let vocabulary = VocabularyRepository::get_all_enabled_entries(pool)
+        .await
+        .map_err(|e| {
+            error!("Failed to read the vocabulary: {}", e);
+            "Could not read the vocabulary. Please try again.".to_string()
+        })?;
+    let transcript = apply_vocabulary_corrections(transcript, &vocabulary);
+
     info!(
-        "Summary inputs for meeting_id {}: notes {} chars",
+        "Summary inputs for meeting_id {}: notes {} chars, vocabulary {} entries",
         meeting_id,
-        notes.chars().count()
+        notes.chars().count(),
+        vocabulary.len()
     );
 
-    Ok(SummaryInputs { notes })
+    Ok(SummaryInputs { transcript, notes })
 }
 
 #[cfg(test)]
@@ -66,7 +79,7 @@ mod tests {
             .await
             .unwrap();
 
-        let inputs = load_summary_inputs(&pool, "meeting-1").await.unwrap();
+        let inputs = load_summary_inputs(&pool, "meeting-1", "").await.unwrap();
 
         assert_eq!(inputs.notes, "- Ask about licensing");
     }
@@ -75,8 +88,28 @@ mod tests {
     async fn a_meeting_without_notes_gives_empty_notes() {
         let pool = pool_with_meeting().await;
 
-        let inputs = load_summary_inputs(&pool, "meeting-1").await.unwrap();
+        let inputs = load_summary_inputs(&pool, "meeting-1", "").await.unwrap();
 
         assert_eq!(inputs.notes, "");
+    }
+
+    #[tokio::test]
+    async fn the_transcript_gets_the_vocabulary_corrections() {
+        let pool = pool_with_meeting().await;
+        let set = VocabularyRepository::create_set(&pool, "Products", None, true).await.unwrap();
+        sqlx::query(
+            "INSERT INTO vocabulary_entries (id, vocabulary_set_id, term, alternatives, enabled) \
+             VALUES ('1', ?, 'Kubernetes', '[\"cooper netties\"]', 1)",
+        )
+        .bind(&set)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let inputs = load_summary_inputs(&pool, "meeting-1", "[00:01] Cooper Netties is down")
+            .await
+            .unwrap();
+
+        assert_eq!(inputs.transcript, "[00:01] Kubernetes is down");
     }
 }

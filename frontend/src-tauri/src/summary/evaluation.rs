@@ -105,8 +105,8 @@ async fn evaluate_summaries() {
             .await
             .unwrap_or_else(|| "standard_meeting".to_string());
         let template = templates::get_template(&template_id).unwrap();
-        let inputs = load_summary_inputs(&pool, meeting_id).await.unwrap();
-        let language = detect_summary_language(&[text.clone()]).language;
+        let inputs = load_summary_inputs(&pool, meeting_id, &text).await.unwrap();
+        let language = detect_summary_language(&[inputs.transcript.clone()]).language;
 
         let threshold = optional("MEETILY_EVAL_THRESHOLD").unwrap_or_else(|| {
             builtin_token_threshold(&model, report_prompt_overhead(&template, &inputs.notes, ""))
@@ -120,7 +120,7 @@ async fn evaluate_summaries() {
                 &LLMProvider::BuiltInAI,
                 &model,
                 "",
-                &text,
+                &inputs.transcript,
                 &inputs.notes,
                 "",
                 &template_id,
@@ -145,7 +145,7 @@ async fn evaluate_summaries() {
             writeln!(
                 runs_file,
                 "{meeting_id},{run},{model},{template_id},{threshold},{},{},{},{:.1},{}",
-                text.chars().count(),
+                inputs.transcript.chars().count(),
                 inputs.notes.chars().count(),
                 summary.successful_chunk_count,
                 start.elapsed().as_secs_f64(),

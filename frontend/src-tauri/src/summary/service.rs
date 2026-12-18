@@ -387,13 +387,15 @@ impl SummaryService {
             meeting_id
         );
 
-        let inputs = match load_summary_inputs(&pool, &meeting_id).await {
+        let inputs = match load_summary_inputs(&pool, &meeting_id, &text).await {
             Ok(inputs) => inputs,
             Err(e) => {
                 Self::fail_and_cleanup(&pool, &meeting_id, started_at, &e).await;
                 return;
             }
         };
+
+        let text = inputs.transcript.as_str();
 
         // Parse provider
         let provider = match LLMProvider::from_str(&model_provider) {
@@ -524,7 +526,7 @@ impl SummaryService {
         let detected_summary_language =
             Self::read_detected_summary_language(&pool, &meeting_id)
                 .await
-                .or_else(|| Self::detect_summary_language_from_text(&text));
+                .or_else(|| Self::detect_summary_language_from_text(text));
 
         if let Some(code) = &detected_summary_language {
             info!("📝 Detected transcript summary language: {}", code);
@@ -533,7 +535,7 @@ impl SummaryService {
         let template_fingerprint = template_cache_fingerprint(&template);
 
         let cache_source = build_summary_cache_source(
-            &text,
+            text,
             &inputs.notes,
             &custom_prompt,
             &template_id,
@@ -581,7 +583,7 @@ impl SummaryService {
             &provider,
             &model_name,
             &final_api_key,
-            &text,
+            text,
             &inputs.notes,
             &custom_prompt,
             &template_id,

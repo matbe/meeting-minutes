@@ -1,5 +1,5 @@
 use crate::database::models::VocabularyEntry;
-use regex::Regex;
+use regex::{NoExpand, RegexBuilder};
 
 /// Applies vocabulary corrections to transcript text
 /// Replaces known misrecognitions with the correct terms
@@ -28,8 +28,14 @@ pub fn apply_vocabulary_corrections(
                 continue;
             }
 
-            if let Ok(regex) = Regex::new(&format!(r"\b{}\b", regex::escape(&alt))) {
-                corrected = regex.replace_all(&corrected, &entry.term).to_string();
+            // Any case, like the correction in the transcript view (vocabularyCorrection.ts)
+            if let Ok(regex) = RegexBuilder::new(&format!(r"\b{}\b", regex::escape(&alt)))
+                .case_insensitive(true)
+                .build()
+            {
+                corrected = regex
+                    .replace_all(&corrected, NoExpand(entry.term.as_str()))
+                    .to_string();
             }
         }
     }
@@ -96,9 +102,9 @@ mod tests {
             enabled: true,
         };
 
-        let text = "The A P I is critical. Use the API endpoint.";
+        let text = "The a p i is critical. Use the Api endpoint, not rapid ones.";
         let corrected = apply_vocabulary_corrections(text, &[entry]);
 
-        assert_eq!(corrected, "The API is critical. Use the API endpoint.");
+        assert_eq!(corrected, "The API is critical. Use the API endpoint, not rapid ones.");
     }
 }
