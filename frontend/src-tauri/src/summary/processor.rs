@@ -224,6 +224,21 @@ fn build_chunk_summary_user_prompt(chunk: &str, context: &MeetingContext) -> Str
     )
 }
 
+const CHUNK_OVERLAP_TOKENS: usize = 100;
+
+/// Splits a long meeting evenly. The facts of a larger part do not fit in one answer, and an
+/// uneven split leaves a short last part that gets far too much weight in the report.
+fn extraction_chunk_size(total_tokens: usize, token_threshold: usize) -> usize {
+    const LARGEST: usize = 6000;
+    // The overlap, and what a chunk loses when it ends at a sentence
+    const MARGIN: usize = 2 * CHUNK_OVERLAP_TOKENS;
+    let largest = token_threshold
+        .saturating_sub(300 + MARGIN)
+        .clamp(1, LARGEST);
+    let parts = total_tokens.div_ceil(largest).max(1);
+    total_tokens.div_ceil(parts) + MARGIN
+}
+
 /// Combining blurs the extracted facts, so it only happens when they do not fit the report prompt.
 fn needs_combining(extracts: &str, token_threshold: usize) -> bool {
     rough_token_count(extracts) >= token_threshold
@@ -441,7 +456,11 @@ pub(crate) async fn generate_meeting_summary(
             if (provider == &LLMProvider::Ollama || provider == &LLMProvider::BuiltInAI)
                 && total_tokens >= token_threshold
             {
-                let chunks = chunk_text(text, token_threshold - 300, 100);
+                let chunks = chunk_text(
+                    text,
+                    extraction_chunk_size(total_tokens, token_threshold),
+                    CHUNK_OVERLAP_TOKENS,
+                );
                 let num_chunks = chunks.len();
                 let mut chunk_summaries = Vec::with_capacity(num_chunks);
                 for (index, chunk) in chunks.iter().enumerate() {
@@ -759,6 +778,30 @@ mod tests {
         assert!(prompt.to_lowercase().contains("no reasoning")
             || prompt.contains("meta-commentary")
             || prompt.contains("self-correction"));
+    }
+
+    #[test]
+    fn long_meetings_are_split_into_even_parts() {
+        let line = "[10:00] Somebody says one short sentence here. ";
+        for total_tokens in [25_000, 26_000, 30_100, 60_000] {
+            let text = line.repeat(total_tokens * 100 / 35 / line.len());
+            let total = rough_token_count(&text);
+            let chunks = chunk_text(
+                &text,
+                extraction_chunk_size(total, 24_792),
+                CHUNK_OVERLAP_TOKENS,
+            );
+            let sizes: Vec<usize> = chunks.iter().map(|c| rough_token_count(c)).collect();
+            assert_eq!(sizes.len(), total.div_ceil(6000), "{sizes:?}");
+            let (smallest, largest) = (sizes.iter().min().unwrap(), sizes.iter().max().unwrap());
+            assert!(*largest <= 6200 && smallest * 10 >= largest * 8, "{sizes:?}");
+        }
+    }
+
+    #[test]
+    fn extraction_chunks_stay_below_a_small_threshold() {
+        assert!(extraction_chunk_size(10_000, 2000) <= 1700);
+        assert!(extraction_chunk_size(100, 0) > 0);
     }
 
     #[test]
