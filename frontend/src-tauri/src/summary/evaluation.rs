@@ -22,7 +22,7 @@
 use super::inputs::load_summary_inputs;
 use super::language_detection::detect_summary_language;
 use super::llm_client::LLMProvider;
-use super::processor::generate_meeting_summary;
+use super::processor::{generate_meeting_summary, report_prompt_overhead};
 use super::service::builtin_token_threshold;
 use super::summary_engine::client::force_shutdown_sidecar;
 use super::templates;
@@ -81,9 +81,6 @@ async fn evaluate_summaries() {
         Some(model) => model,
         None => SettingsRepository::get_model_config(&pool).await.unwrap().unwrap().model,
     };
-    let threshold =
-        optional("MEETILY_EVAL_THRESHOLD").unwrap_or_else(|| builtin_token_threshold(&model));
-
     let runs_path = out.join("runs.csv");
     let is_new = !runs_path.exists();
     let mut runs_file =
@@ -110,6 +107,10 @@ async fn evaluate_summaries() {
         let template = templates::get_template(&template_id).unwrap();
         let inputs = load_summary_inputs(&pool, meeting_id).await.unwrap();
         let language = detect_summary_language(&[text.clone()]).language;
+
+        let threshold = optional("MEETILY_EVAL_THRESHOLD").unwrap_or_else(|| {
+            builtin_token_threshold(&model, report_prompt_overhead(&template, &inputs.notes, ""))
+        });
 
         for run in 1..=runs {
             eprintln!("=== {meeting_id} run {run}/{runs}: {model}, {template_id}, threshold {threshold}");

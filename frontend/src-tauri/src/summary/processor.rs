@@ -270,6 +270,18 @@ fn build_final_report_user_prompt(
     prompt
 }
 
+/// Estimated tokens of the report prompt without the transcript.
+pub(crate) fn report_prompt_overhead(
+    template: &Template,
+    meeting_notes: &str,
+    custom_prompt: &str,
+) -> usize {
+    rough_token_count(&build_final_report_system_prompt(
+        &template.to_section_instructions(),
+        &template.to_markdown_structure(),
+    )) + rough_token_count(&build_final_report_user_prompt("", meeting_notes, custom_prompt))
+}
+
 /// Rough token count estimation using character count
 pub fn rough_token_count(s: &str) -> usize {
     let char_count = s.chars().count();

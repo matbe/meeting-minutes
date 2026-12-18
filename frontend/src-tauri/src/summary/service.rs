@@ -7,7 +7,7 @@ use crate::summary::language_detection::detect_summary_language;
 use crate::summary::metadata::read_detected_summary_language_from_metadata;
 use crate::summary::processor::{
     clean_llm_markdown_detailed, extract_meeting_name_from_markdown, generate_meeting_summary,
-    language_name_from_code, require_visible_markdown,
+    language_name_from_code, report_prompt_overhead, require_visible_markdown,
 };
 use crate::summary::summary_engine::models;
 use crate::summary::templates::{self, Template};
@@ -215,12 +215,24 @@ fn extract_cached_english_markdown(
     }
 }
 
+fn transcript_budget(context_size: usize, prompt_overhead: usize) -> usize {
+    /// Very long notes must not leave room for only a few lines per part.
+    const MIN_TRANSCRIPT_TOKENS: usize = 2000;
+
+    let free = context_size.saturating_sub(models::DEFAULT_MAX_TOKENS as usize + prompt_overhead);
+    // rough_token_count has no margin: a transcript full of time markers needs all of its
+    // 0.35 tokens per character, and other languages can need more
+    (free * 9 / 10).max(MIN_TRANSCRIPT_TOKENS)
+}
+
 /// Transcript size in tokens above which a built-in model gets the transcript in parts.
-pub(crate) fn builtin_token_threshold(model_name: &str) -> usize {
+///
+/// The context also has to hold the rest of the prompt and the answer. `prompt_overhead` is the
+/// estimated size of that rest.
+pub(crate) fn builtin_token_threshold(model_name: &str, prompt_overhead: usize) -> usize {
     match models::get_model_by_name(model_name) {
         Some(model_def) => {
-            // Reserve 300 tokens for prompt overhead
-            let optimal = model_def.context_size.saturating_sub(300) as usize;
+            let optimal = transcript_budget(model_def.context_size as usize, prompt_overhead);
             info!(
                 "✓ Using BuiltInAI context size: {} tokens (chunk size: {})",
                 model_def.context_size, optimal
@@ -465,6 +477,15 @@ impl SummaryService {
             api_key
         };
 
+        let template = match templates::get_template(&template_id) {
+            Ok(template) => template,
+            Err(e) => {
+                let err_msg = format!("Failed to load template '{}': {}", template_id, e);
+                Self::fail_and_cleanup(&pool, &meeting_id, started_at, &err_msg).await;
+                return;
+            }
+        };
+
         // Dynamically fetch context size based on provider and model
         let token_threshold = if provider == LLMProvider::Ollama {
             match METADATA_CACHE.get_or_fetch(&model_name, ollama_endpoint.as_deref()).await {
@@ -486,7 +507,8 @@ impl SummaryService {
                 }
             }
         } else if provider == LLMProvider::BuiltInAI {
-            builtin_token_threshold(&model_name)
+            let overhead = report_prompt_overhead(&template, &inputs.notes, &custom_prompt);
+            builtin_token_threshold(&model_name, overhead)
         } else {
             // Cloud providers (OpenAI, Claude, Groq, CustomOpenAI) handle large contexts automatically
             100000  // Effectively unlimited for single-pass processing
@@ -508,14 +530,6 @@ impl SummaryService {
             info!("📝 Detected transcript summary language: {}", code);
         }
 
-        let template = match templates::get_template(&template_id) {
-            Ok(template) => template,
-            Err(e) => {
-                let err_msg = format!("Failed to load template '{}': {}", template_id, e);
-                Self::fail_and_cleanup(&pool, &meeting_id, started_at, &err_msg).await;
-                return;
-            }
-        };
         let template_fingerprint = template_cache_fingerprint(&template);
 
         let cache_source = build_summary_cache_source(
@@ -803,6 +817,18 @@ mod tests {
             strip_title_if_present("  # Title\n## Section\nbody"),
             "## Section\nbody"
         );
+    }
+
+    #[test]
+    fn transcript_budget_leaves_room_for_the_prompt_and_the_answer() {
+        let budget = transcript_budget(32768, 1500);
+        assert!(budget + 1500 + models::DEFAULT_MAX_TOKENS as usize <= 32768);
+        assert_eq!(budget, 24454);
+    }
+
+    #[test]
+    fn transcript_budget_stays_usable_with_very_long_notes() {
+        assert_eq!(transcript_budget(32768, 40_000), 2000);
     }
 
     fn sample_cache_source() -> SummaryCacheSource {
