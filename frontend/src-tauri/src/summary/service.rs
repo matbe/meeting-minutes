@@ -9,6 +9,7 @@ use crate::summary::processor::{
     clean_llm_markdown_detailed, extract_meeting_name_from_markdown, generate_meeting_summary,
     language_name_from_code, require_visible_markdown,
 };
+use crate::summary::summary_engine::models;
 use crate::summary::templates::{self, Template};
 use crate::ollama::metadata::ModelMetadataCache;
 use crate::utils::url_origin_for_log;
@@ -211,6 +212,25 @@ fn extract_cached_english_markdown(
         Ok(None)
     } else {
         Ok(Some(cache.markdown))
+    }
+}
+
+/// Transcript size in tokens above which a built-in model gets the transcript in parts.
+pub(crate) fn builtin_token_threshold(model_name: &str) -> usize {
+    match models::get_model_by_name(model_name) {
+        Some(model_def) => {
+            // Reserve 300 tokens for prompt overhead
+            let optimal = model_def.context_size.saturating_sub(300) as usize;
+            info!(
+                "✓ Using BuiltInAI context size: {} tokens (chunk size: {})",
+                model_def.context_size, optimal
+            );
+            optimal
+        }
+        None => {
+            warn!("Unknown model: {}, using default 2048", model_name);
+            1748  // 2048 - 300 for overhead
+        }
     }
 }
 
@@ -466,26 +486,7 @@ impl SummaryService {
                 }
             }
         } else if provider == LLMProvider::BuiltInAI {
-            // Get model's context size from registry
-            use crate::summary::summary_engine::models;
-            let model = models::get_model_by_name(&model_name)
-                .ok_or_else(|| format!("Unknown model: {}", model_name));
-
-            match model {
-                Ok(model_def) => {
-                    // Reserve 300 tokens for prompt overhead
-                    let optimal = model_def.context_size.saturating_sub(300) as usize;
-                    info!(
-                        "✓ Using BuiltInAI context size: {} tokens (chunk size: {})",
-                        model_def.context_size, optimal
-                    );
-                    optimal
-                }
-                Err(e) => {
-                    warn!("{}, using default 2048", e);
-                    1748  // 2048 - 300 for overhead
-                }
-            }
+            builtin_token_threshold(&model_name)
         } else {
             // Cloud providers (OpenAI, Claude, Groq, CustomOpenAI) handle large contexts automatically
             100000  // Effectively unlimited for single-pass processing
