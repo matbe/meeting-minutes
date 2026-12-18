@@ -142,7 +142,7 @@
       <button class="btn btn-secondary" id="dismissBtn">Dismiss</button>
     </div>
 
-    <!-- Buttons: meeting-ended mode -->
+    <!-- Buttons: meeting-ended and meeting-changed mode -->
     <div class="actions hidden" id="ended-actions">
       <button class="btn btn-stop" id="stopBtn">&#9632; Stop Now</button>
       <button class="btn btn-secondary" id="keepBtn">Keep Recording</button>
@@ -159,6 +159,7 @@
   // and hides the window after every action. The "meeting ended" countdown
   // runs in Rust too; this page only displays it.
   var AUTO_DISMISS_SECONDS = 30;
+  var CHANGED_DISMISS_SECONDS = 60;
   var tickTimer = null;
   var busy = false;
 
@@ -170,6 +171,7 @@
   var progressFill = document.getElementById('progressFill');
   var card         = document.getElementById('card');
   var closeBtn     = document.getElementById('closeBtn');
+  var stopBtn      = document.getElementById('stopBtn');
 
   function setButtonsEnabled(enabled) {
     document.querySelectorAll('.btn, .close-btn').forEach(function (b) {
@@ -224,7 +226,15 @@
     // Ending a recording needs an explicit choice, so no close button then.
     closeBtn.classList.toggle('hidden', payload.mode === 'meeting-ended');
 
-    if (payload.mode === 'meeting-ended') {
+    if (payload.mode === 'meeting-changed') {
+      dot.className = 'dot ended';
+      detectedActs.classList.add('hidden');
+      endedActs.classList.remove('hidden');
+      stopBtn.textContent = '\u25A0 Stop and Save';
+      subtitleEl.textContent = payload.subtitle || '';
+      startProgress(CHANGED_DISMISS_SECONDS, null, function () { sendAction('keep-recording'); });
+    } else if (payload.mode === 'meeting-ended') {
+      stopBtn.textContent = '\u25A0 Stop Now';
       dot.className = 'dot ended';
       detectedActs.classList.add('hidden');
       endedActs.classList.remove('hidden');
@@ -243,7 +253,7 @@
   closeBtn.addEventListener('click', function () { sendAction('dismiss'); });
   document.getElementById('startBtn').addEventListener('click', function () { sendAction('start-recording'); });
   document.getElementById('dismissBtn').addEventListener('click', function () { sendAction('dismiss'); });
-  document.getElementById('stopBtn').addEventListener('click', function () { sendAction('stop-recording'); });
+  stopBtn.addEventListener('click', function () { sendAction('stop-recording'); });
   document.getElementById('keepBtn').addEventListener('click', function () { sendAction('keep-recording'); });
 
   window.__meetilyOverlayShow = show;

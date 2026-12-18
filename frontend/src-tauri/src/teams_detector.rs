@@ -105,7 +105,8 @@ struct WindowRect {
 /// Result of one detection poll while Teams is in a call.
 #[derive(Debug, Clone)]
 struct Detection {
-    title: Option<String>,
+    /// Meeting subjects in the titles of all Teams meeting windows, topmost first.
+    titles: Vec<String>,
     rect: Option<WindowRect>,
     /// True when the call was confirmed by Teams capturing audio,
     /// false when it was inferred from window titles only.
@@ -119,6 +120,7 @@ struct Detection {
 enum OverlayMode {
     MeetingDetected,
     MeetingEnded,
+    MeetingChanged,
 }
 
 pub struct DetectorInner {
@@ -141,6 +143,12 @@ pub struct DetectorInner {
     consecutive_detected: u32,
     consecutive_absent: u32,
     overlay: Option<OverlayMode>,
+    /// Another subject than `meeting_title`, and the polls it has been there.
+    new_title: Option<(String, u32)>,
+    /// Subject of the ended meeting the current recording still holds.
+    recorded_title: Option<String>,
+    /// Offer to record the current meeting once the previous recording stopped.
+    prompt_after_stop: bool,
     /// Countdown that stops the recording after a meeting ends.
     auto_stop: Option<tokio::task::JoinHandle<()>>,
     background: BackgroundTask,
@@ -161,6 +169,9 @@ impl Default for DetectorInner {
             consecutive_detected: 0,
             consecutive_absent: 0,
             overlay: None,
+            new_title: None,
+            recorded_title: None,
+            prompt_after_stop: false,
             auto_stop: None,
             background: BackgroundTask::default(),
         }
@@ -552,6 +563,11 @@ fn detect_teams_meeting() -> Option<Detection> {
 
     let windows = win::find_teams_windows(&teams_pids);
     let meeting_window = windows.iter().find(|w| w.is_meeting);
+    let titles: Vec<String> = windows
+        .iter()
+        .filter(|w| w.is_meeting)
+        .map(|w| win::extract_meeting_title(&w.title))
+        .collect();
 
     let in_call = match &audio {
         Some(a) => !a.capture_devices.is_empty(),
@@ -560,7 +576,7 @@ fn detect_teams_meeting() -> Option<Detection> {
     if in_call {
         let audio = audio.unwrap_or_default();
         return Some(Detection {
-            title: meeting_window.map(|w| win::extract_meeting_title(&w.title)),
+            titles,
             rect: meeting_window.or(windows.first()).and_then(|w| w.rect),
             from_audio: true,
             mic_device: audio.capture_devices.into_iter().next(),
@@ -574,7 +590,7 @@ fn detect_teams_meeting() -> Option<Detection> {
         return None;
     }
     meeting_window.map(|w| Detection {
-        title: Some(win::extract_meeting_title(&w.title)),
+        titles,
         rect: w.rect,
         from_audio: false,
         mic_device: None,
@@ -740,6 +756,62 @@ impl DetectorInner {
         self.followed_devices = None;
         self.consecutive_detected = 0;
         self.consecutive_absent = 0;
+        self.new_title = None;
+        self.prompt_after_stop = false;
+    }
+
+    /// Whether the call is now another meeting. The old subject must be gone from all Teams
+    /// windows and the new one stay for `TITLE_STABLE_POLLS` polls, because other Teams windows
+    /// come and go during a call.
+    fn title_changed(&mut self, titles: &[String]) -> bool {
+        let Some(title) = titles.first() else {
+            self.new_title = None;
+            return false;
+        };
+        let Some(current) = &self.meeting_title else {
+            self.meeting_title = Some(title.clone());
+            return false;
+        };
+        if titles.contains(current) {
+            self.new_title = None;
+            return false;
+        }
+        let polls = match &self.new_title {
+            Some((new, polls)) if new == title => polls + 1,
+            _ => 1,
+        };
+        if polls < TITLE_STABLE_POLLS {
+            self.new_title = Some((title.clone(), polls));
+            return false;
+        }
+        self.new_title = None;
+        self.meeting_title = Some(title.clone());
+        true
+    }
+
+    fn show_start_prompt<R: Runtime>(&mut self, app: &AppHandle<R>) {
+        let display = self.meeting_title.as_deref().unwrap_or("Teams meeting");
+        let payload = serde_json::json!({
+            "mode": "meeting-detected",
+            "title": format!("Teams: {}", display),
+            "subtitle": "Would you like to start recording?",
+        });
+        self.show_overlay(app, OverlayMode::MeetingDetected, payload);
+    }
+
+    /// The user went to another meeting. Without an answer the recording goes on.
+    fn change_meeting<R: Runtime>(&mut self, app: &AppHandle<R>, recording: bool) {
+        log::info!("Teams meeting changed during the call (recording: {})", recording);
+        self.meeting_started_at = Some(chrono::Utc::now());
+        if recording {
+            let display = self.meeting_title.as_deref().unwrap_or("another meeting");
+            let payload = serde_json::json!({
+                "mode": "meeting-changed",
+                "title": format!("Now in: {}", display),
+                "subtitle": "Stop and save the recording of the previous meeting?",
+            });
+            self.show_overlay(app, OverlayMode::MeetingChanged, payload);
+        }
     }
 
     fn confirm_meeting<R: Runtime>(&mut self, app: &AppHandle<R>, recording: bool) {
@@ -766,16 +838,7 @@ impl DetectorInner {
         );
 
         if !recording {
-            let display = title.unwrap_or_else(|| "Teams meeting".to_string());
-            self.show_overlay(
-                app,
-                OverlayMode::MeetingDetected,
-                serde_json::json!({
-                    "mode": "meeting-detected",
-                    "title": format!("Teams: {}", display),
-                    "subtitle": "Would you like to start recording?",
-                }),
-            );
+            self.show_start_prompt(app);
         }
     }
 
@@ -793,6 +856,7 @@ impl DetectorInner {
         self.last_ended_at = Some(now);
 
         if recording {
+            self.recorded_title = self.meeting_title.clone();
             self.show_overlay(
                 app,
                 OverlayMode::MeetingEnded,
@@ -861,11 +925,23 @@ impl DetectorInner {
 
     /// Advance the state machine with one poll result.
     fn step<R: Runtime>(&mut self, app: &AppHandle<R>, detection: Option<Detection>, recording: bool) {
+        if !recording {
+            self.recorded_title = None;
+        }
         match detection {
             Some(d) => {
                 self.consecutive_absent = 0;
-                if d.title.is_some() {
-                    self.meeting_title = d.title.clone();
+                match self.state {
+                    TeamsDetectionState::InMeeting | TeamsDetectionState::MeetingEnding => {
+                        if self.title_changed(&d.titles) {
+                            self.change_meeting(app, recording);
+                        }
+                    }
+                    TeamsDetectionState::Idle | TeamsDetectionState::MeetingDetected => {
+                        if let Some(title) = d.titles.first() {
+                            self.meeting_title = Some(title.clone());
+                        }
+                    }
                 }
                 if d.rect.is_some() {
                     self.meeting_rect = d.rect;
@@ -879,13 +955,17 @@ impl DetectorInner {
                     }
                     TeamsDetectionState::Idle | TeamsDetectionState::MeetingDetected => {
                         // The call came back while the stop countdown runs
-                        // (e.g. a dropped connection): keep recording.
+                        // (e.g. a dropped connection): keep recording. If it is
+                        // another meeting, title_changed finds out in the next polls.
                         if self.auto_stop.is_some() {
                             log::info!("Teams call resumed during auto-stop countdown, continuing recording");
                             self.cancel_auto_stop();
                             self.hide_overlay(app);
                             self.state = TeamsDetectionState::InMeeting;
                             self.meeting_started_at = Some(chrono::Utc::now());
+                            if let Some(recorded) = self.recorded_title.take() {
+                                self.meeting_title = Some(recorded);
+                            }
                             return;
                         }
                         // Post-meeting Teams screens look like meetings to the
@@ -896,6 +976,11 @@ impl DetectorInner {
                         self.consecutive_detected += 1;
                         if self.consecutive_detected >= START_DEBOUNCE {
                             self.confirm_meeting(app, recording);
+                            // "Keep Recording" was chosen when the last meeting ended:
+                            // compare with that one in the next polls.
+                            if let Some(recorded) = self.recorded_title.take() {
+                                self.meeting_title = Some(recorded);
+                            }
                         } else {
                             self.state = TeamsDetectionState::MeetingDetected;
                         }
@@ -927,7 +1012,13 @@ impl DetectorInner {
                 self.cancel_auto_stop();
                 self.hide_overlay(app);
             }
+            Some(OverlayMode::MeetingChanged) if !recording => self.hide_overlay(app),
             _ => {}
+        }
+
+        if self.prompt_after_stop && !recording && self.state == TeamsDetectionState::InMeeting {
+            self.prompt_after_stop = false;
+            self.show_start_prompt(app);
         }
     }
 }
@@ -954,6 +1045,8 @@ const END_DEBOUNCE: u32 = 2;
 /// Consecutive polls Teams' devices must stay the same before a recording
 /// follows them.
 const FOLLOW_STABLE_POLLS: u32 = 2;
+/// Consecutive polls with another subject before the meeting counts as changed.
+const TITLE_STABLE_POLLS: u32 = 3;
 /// Seconds to wait after a meeting ends before allowing new detection.
 /// Prevents post-meeting Teams screens (summary, feedback) from being
 /// falsely detected as a new meeting by the window-title fallback.
@@ -1041,6 +1134,9 @@ pub async fn teams_overlay_action<R: Runtime>(app: AppHandle<R>, action: String)
     let state = app.state::<TeamsDetectorState>();
     let mut guard = state.inner.write().await;
     let meeting_title = guard.meeting_title.clone();
+    if action == "stop-recording" && guard.overlay == Some(OverlayMode::MeetingChanged) {
+        guard.prompt_after_stop = true;
+    }
     guard.cancel_auto_stop();
     guard.hide_overlay(&app);
     drop(guard);
@@ -1079,5 +1175,56 @@ pub async fn get_teams_detection_status<R: Runtime>(
             "speaker_device": guard.speaker_device,
             "supported": true,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn in_meeting(title: Option<&str>) -> DetectorInner {
+        DetectorInner {
+            state: TeamsDetectionState::InMeeting,
+            meeting_title: title.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    /// Polls after which the meeting counted as changed.
+    fn changes(inner: &mut DetectorInner, polls: &[&[&str]]) -> Vec<usize> {
+        (1..)
+            .zip(polls)
+            .filter(|(_, titles)| {
+                let titles: Vec<String> = titles.iter().map(|t| t.to_string()).collect();
+                inner.title_changed(&titles)
+            })
+            .map(|(poll, _)| poll)
+            .collect()
+    }
+
+    #[test]
+    fn another_meeting_is_reported_once_when_its_title_stays() {
+        let mut inner = in_meeting(Some("A"));
+        assert_eq!(changes(&mut inner, &[&["A"], &["B"], &["B"], &["B"], &["B"]]), [4]);
+        assert_eq!(inner.meeting_title.as_deref(), Some("B"));
+    }
+
+    #[test]
+    fn other_teams_windows_do_not_count_as_another_meeting() {
+        let mut inner = in_meeting(Some("A"));
+        let polls: &[&[&str]] = &[
+            &["Chat", "A"], &["Chat", "A"], &["Chat", "A"], // a window on top of the meeting
+            &["B"], &["B"], &["A"], &["B"], &["B"],         // never there long enough
+            &[], &["B"], &["B"],                            // no readable title in between
+        ];
+        assert!(changes(&mut inner, polls).is_empty());
+        assert_eq!(inner.meeting_title.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn a_title_that_appears_late_is_not_another_meeting() {
+        let mut inner = in_meeting(None);
+        assert!(changes(&mut inner, &[&[], &["A"], &["A"], &["A"], &["A"]]).is_empty());
+        assert_eq!(inner.meeting_title.as_deref(), Some("A"));
     }
 }
