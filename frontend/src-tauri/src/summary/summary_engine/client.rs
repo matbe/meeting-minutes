@@ -28,6 +28,7 @@ enum Request {
         max_tokens: Option<i32>,
         context_size: Option<u32>,
         model_path: Option<String>,
+        layer_count: Option<u32>,
         // Sampling parameters
         temperature: Option<f32>,
         top_k: Option<i32>,
@@ -185,6 +186,7 @@ pub async fn generate_with_builtin(
         max_tokens: Some(models::DEFAULT_MAX_TOKENS),
         context_size: Some(model_def.context_size),
         model_path: Some(model_path.to_string_lossy().to_string()),
+        layer_count: Some(model_def.layer_count),
         temperature: Some(sampling.temperature),
         top_k: Some(sampling.top_k),
         top_p: Some(sampling.top_p),
@@ -309,6 +311,7 @@ mod tests {
             max_tokens: Some(512),
             context_size: Some(2048),
             model_path: Some("/path/to/model.gguf".to_string()),
+            layer_count: Some(32),
             temperature: Some(1.0),
             top_k: Some(64),
             top_p: Some(0.95),
@@ -323,6 +326,7 @@ mod tests {
         assert!(json.contains("\"type\":\"generate\""));
         assert!(json.contains("\"prompt\":\"test prompt\""));
         assert!(json.contains("\"max_tokens\":512"));
+        assert!(json.contains("\"layer_count\":32"));
         assert!(json.contains("\"temperature\":1.0"));
         assert!(json.contains("\"presence_penalty\":0.3"));
         assert!(json.contains("\"frequency_penalty\":0.0"));

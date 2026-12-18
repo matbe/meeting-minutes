@@ -27,6 +27,8 @@ enum Request {
         max_tokens: Option<i32>,
         context_size: Option<u32>,
         model_path: Option<String>,
+        /// Transformer layers of the model, without the output layer
+        layer_count: Option<u32>,
         // Sampling parameters
         temperature: Option<f32>,
         top_k: Option<i32>,
@@ -259,9 +261,33 @@ fn calculate_gpu_layers(
 }
 
 /// Get default GPU layer count with smart detection
-fn get_default_gpu_layers(model_path: &PathBuf, context_size: u32) -> u32 {
+fn get_default_gpu_layers(
+    model_path: &PathBuf,
+    context_size: u32,
+    layer_count: Option<u32>,
+) -> u32 {
     let vram = detect_vram_gb();
-    // TODO: Use actual model metadata instead of heuristics
+    let layers = layer_count
+        .map(offloadable_layers)
+        .unwrap_or_else(|| estimate_layers(model_path));
+
+    layers_to_request(calculate_gpu_layers(model_path, layers, vram, context_size), layers)
+}
+
+/// Asks for every layer when the model fits. Some model files hold more blocks than the model
+/// has transformer layers, and an exact count would leave those on the CPU.
+fn layers_to_request(fitting: u32, total: u32) -> u32 {
+    const ALL_LAYERS: u32 = 999;
+    if fitting >= total { ALL_LAYERS } else { fitting }
+}
+
+/// llama.cpp counts the output layer as one more layer to offload
+fn offloadable_layers(layer_count: u32) -> u32 {
+    layer_count + 1
+}
+
+/// For callers that do not send the layer count
+fn estimate_layers(model_path: &PathBuf) -> u32 {
     // Heuristic: Estimate total layers based on file size
     // 7B models (Q4) are ~4.1GB and have ~32-35 layers
     // 1B models (Q4) are ~1.1GB and have ~20-28 layers
@@ -269,9 +295,7 @@ fn get_default_gpu_layers(model_path: &PathBuf, context_size: u32) -> u32 {
         .map(|m| m.len() as f32 / 1024.0 / 1024.0 / 1024.0)
         .unwrap_or(0.0);
 
-    let estimated_layers = if file_size_gb > 2.5 { 33 } else { 28 };
-
-    calculate_gpu_layers(model_path, estimated_layers, vram, context_size)
+    if file_size_gb > 2.5 { 33 } else { 28 }
 }
 
 // ============================================================================
@@ -314,7 +338,12 @@ impl ModelState {
         Self::current_timestamp() - self.last_activity.load(Ordering::SeqCst)
     }
 
-    fn load_model_if_needed(&mut self, model_path: PathBuf, context_size: u32) -> Result<()> {
+    fn load_model_if_needed(
+        &mut self,
+        model_path: PathBuf,
+        context_size: u32,
+        layer_count: Option<u32>,
+    ) -> Result<()> {
         // Check if model is already loaded
         if let Some(ref loaded_path) = self.model_path {
             if loaded_path == &model_path && self.context_size == context_size {
@@ -327,7 +356,7 @@ impl ModelState {
         eprintln!("📥 Loading model: {}", model_path.display());
 
         // Detect GPU layers
-        let gpu_layers = get_default_gpu_layers(&model_path, context_size);
+        let gpu_layers = get_default_gpu_layers(&model_path, context_size, layer_count);
 
         // Configure model parameters with GPU offload
         let model_params = LlamaModelParams::default().with_n_gpu_layers(gpu_layers);
@@ -595,6 +624,7 @@ fn main() -> Result<()> {
                         max_tokens,
                         context_size,
                         model_path,
+                        layer_count,
                         temperature,
                         top_k,
                         top_p,
@@ -621,7 +651,7 @@ fn main() -> Result<()> {
                         // Load model if path provided
                         if let Some(path_str) = model_path {
                             let path = PathBuf::from(path_str);
-                            if let Err(e) = state.load_model_if_needed(path, context_size) {
+                            if let Err(e) = state.load_model_if_needed(path, context_size, layer_count) {
                                 send_response(&Response::Response {
                                     text: String::new(),
                                     error: Some(format!("Failed to load model: {}", e)),
@@ -679,6 +709,23 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generate_request_layer_count_is_optional_and_gets_the_output_layer() {
+        let layers = |json: &str| match serde_json::from_str(json).unwrap() {
+            Request::Generate { layer_count, .. } => layer_count.map(offloadable_layers),
+            _ => panic!("expected generate request"),
+        };
+        assert_eq!(layers(r#"{"type":"generate","prompt":"x"}"#), None);
+        assert_eq!(layers(r#"{"type":"generate","prompt":"x","layer_count":32}"#), Some(33));
+    }
+
+    #[test]
+    fn a_model_that_fits_is_offloaded_completely() {
+        assert_eq!(layers_to_request(65, 65), 999);
+        assert_eq!(layers_to_request(40, 65), 40);
+        assert_eq!(layers_to_request(0, 65), 0);
+    }
 
     #[test]
     fn generate_request_defaults_penalties_when_omitted() {
