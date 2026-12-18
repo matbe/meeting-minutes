@@ -5,6 +5,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { MeetingSummary, SummaryProcessResponse, Speaker, TranscriptSegmentData, SpeakerLabel } from '@/types';
 import { useSidebar } from '@/components/Sidebar/SidebarProvider';
 import Analytics from '@/lib/analytics';
+import { getUnsavedRecordingNotes, markRecordingNotesSaved } from '@/lib/recording-notes';
 import { toast } from 'sonner';
 import { TranscriptPanel } from '@/components/MeetingDetails/TranscriptPanel';
 import { SummaryPanel } from '@/components/MeetingDetails/SummaryPanel';
@@ -66,50 +67,17 @@ export default function PageContent({
   // Notes hook - persistent markdown notes for this meeting
   const notes = useNotes({ meetingId: meeting.id });
 
-  // Persist recording notes from sessionStorage (when navigating from recording page)
+  // Save recording notes that changed after the recording was stopped (or could not be saved then)
+  const { updateNotes, flushNotes } = notes;
   useEffect(() => {
-    const savedMarkdown = sessionStorage.getItem('recording_notes_markdown');
-    const savedBlocksJson = sessionStorage.getItem('recording_notes_blocks');
-    const recordingMeetingId = sessionStorage.getItem('current_recording_meeting_id');
-    
-    // Only persist if we have notes AND the recording has finished (recordingMeetingId is set).
-    // Without a recordingMeetingId the recording is still in progress and the notes belong
-    // to the *current* recording, not the meeting page being viewed – saving them here
-    // would attach them to the wrong meeting (especially when the previous meeting has no notes).
-    if (savedMarkdown && savedMarkdown.trim() && recordingMeetingId) {
-      // Only persist to this page's meeting if it matches the recording that produced the notes
-      if (recordingMeetingId !== meeting.id) {
-        console.log('📝 Recording notes belong to meeting', recordingMeetingId, ', skipping save to', meeting.id);
-        return;
-      }
+    const recordingNotes = getUnsavedRecordingNotes(meeting.id);
+    if (!recordingNotes) return;
 
-      console.log('📝 Found recording notes in sessionStorage, saving to DB...');
-      let blocks: any[] | undefined;
-      if (savedBlocksJson) {
-        try {
-          blocks = JSON.parse(savedBlocksJson);
-        } catch { /* ignore parse errors */ }
-      }
-
-      const persistNotes = async () => {
-        console.log('📝 Persisting recording notes to meeting:', recordingMeetingId);
-        
-        try {
-          const saveSucceeded = await notes.saveNotes(savedMarkdown, blocks, recordingMeetingId);
-          if (saveSucceeded) {
-            console.log('✅ Recording notes persisted successfully to DB');
-            console.log('📝 sessionStorage preserved for UI persistence - will be cleared on next recording');
-          } else {
-            console.warn('⚠️ Failed to persist recording notes, keeping sessionStorage data for retry');
-          }
-        } catch (error) {
-          console.error('Error persisting recording notes:', error);
-        }
-      };
-
-      persistNotes();
-    }
-  }, [meeting.id, notes.saveNotes]); // Only on mount / meeting change
+    updateNotes(recordingNotes.markdown, recordingNotes.blocks);
+    void flushNotes().then(saved => {
+      if (saved) markRecordingNotesSaved(recordingNotes.markdown);
+    });
+  }, [meeting.id, updateNotes, flushNotes]);
 
   // Audio player state
   const [audioFilePath, setAudioFilePath] = useState<string | null>(null);
@@ -196,7 +164,6 @@ export default function PageContent({
   });
 
   // The summarizer reads the notes from the database, so save the last edits before every run
-  const { flushNotes } = notes;
   const { handleGenerateSummary, handleRegenerateSummary } = summaryGeneration;
   const saveNotesBeforeSummary = useCallback(async () => {
     if (!(await flushNotes())) {

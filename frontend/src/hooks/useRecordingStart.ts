@@ -6,6 +6,7 @@ import { useConfig } from '@/contexts/ConfigContext';
 import { useRecordingState, RecordingStatus } from '@/contexts/RecordingStateContext';
 import { recordingService } from '@/services/recordingService';
 import Analytics from '@/lib/analytics';
+import { clearRecordingNotes } from '@/lib/recording-notes';
 import { showRecordingNotification } from '@/lib/recordingNotification';
 import {
   getProviderCommands,
@@ -176,9 +177,7 @@ export function useRecordingStart(
 
       // Clear old recording session notes when starting a new recording
       // This ensures each recording starts with a clean notes slate
-      sessionStorage.removeItem('recording_notes_markdown');
-      sessionStorage.removeItem('recording_notes_blocks');
-      sessionStorage.removeItem('current_recording_meeting_id');
+      clearRecordingNotes();
       sessionStorage.removeItem('teams_meeting_title');
       sessionStorage.removeItem('teams_meeting_start');
       console.log('🗑️ Cleared previous recording notes from sessionStorage');

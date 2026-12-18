@@ -8,6 +8,7 @@ import { useRecordingState, RecordingStatus } from '@/contexts/RecordingStateCon
 import { storageService } from '@/services/storageService';
 import { transcriptService } from '@/services/transcriptService';
 import Analytics from '@/lib/analytics';
+import { saveRecordingNotes } from '@/lib/recording-notes';
 import {
   applyPinnedSummaryLanguageToMeeting,
   detectAndCacheSummaryLanguage,
@@ -293,10 +294,13 @@ export function useRecordingStop(
           console.log('   Transcripts:', freshTranscripts.length);
           console.log('   folder_path:', folderPath);
 
-          // Store the newly created meeting ID in sessionStorage so recording notes will persist to this meeting
-          // (even if user navigates away before auto-navigation)
-          sessionStorage.setItem('current_recording_meeting_id', meetingId);
-          console.log('📝 Stored current recording meeting ID for note persistence:', meetingId);
+          // Save the recording notes before navigation, so the automatic summary finds them.
+          // If this fails, the meeting page tries again when it opens.
+          try {
+            await saveRecordingNotes(meetingId);
+          } catch (error) {
+            console.warn('Failed to save recording notes, the meeting page will retry:', error);
+          }
 
           // Mark meeting as saved in IndexedDB (for recovery system)
           await markMeetingAsSaved();
