@@ -189,6 +189,19 @@ pub fn get_available_models() -> Vec<ModelDef> {
             sampling: SamplingParams::qwen35_summary(vec!["<|im_end|>".to_string()]),
             description: "High-quality Qwen 3.5 model for built-in summaries. Best local Qwen option in the current lineup.".to_string(),
         },
+        // Qwen 3.8 27B - For computers with a large GPU. Never picked automatically.
+        ModelDef {
+            name: "qwen3.8:27b".to_string(),
+            display_name: "Qwen 3.8 27B (Large GPU)".to_string(),
+            gguf_file: "Qwen3.8-27B-UD-Q4_K_M.gguf".to_string(),
+            template: "qwen3.5_nonthinking".to_string(),
+            download_url: "https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/resolve/main/Qwen3.8-27B-UD-Q4_K_M.gguf".to_string(),
+            size_mb: 15797,
+            context_size: 32768,
+            layer_count: 64,
+            sampling: SamplingParams::qwen35_summary(vec!["<|im_end|>".to_string()]),
+            description: "Largest built-in model. Needs a GPU with about 24 GB of free memory.".to_string(),
+        },
         // Gemma 3 4B - Legacy alternative retained for users who prefer Gemma output.
         ModelDef {
             name: "gemma3:4b".to_string(),
@@ -358,6 +371,16 @@ mod tests {
         assert_eq!(qwen_4b.context_size, 32768);
         assert_eq!(qwen_4b.layer_count, 32);
         assert_eq!(qwen_4b.sampling, SamplingParams::qwen35_summary(vec!["<|im_end|>".to_string()]));
+    }
+
+    #[test]
+    fn qwen38_27b_uses_the_nonthinking_prompt_format() {
+        let model = get_model_by_name("qwen3.8:27b").expect("qwen 27b model should exist");
+        assert_eq!(model.gguf_file, "Qwen3.8-27B-UD-Q4_K_M.gguf");
+        assert!(model.download_url.ends_with(&model.gguf_file));
+        assert_eq!(model.template, "qwen3.5_nonthinking");
+        assert_eq!(model.size_mb, 15797);
+        assert_eq!(model.layer_count, 64);
     }
 
     #[test]

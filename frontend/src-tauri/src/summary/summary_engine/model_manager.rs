@@ -473,7 +473,8 @@ impl ModelManager {
         let client = Client::builder()
             .tcp_nodelay(true) // Disable Nagle's algorithm for faster streaming
             .pool_max_idle_per_host(1) // Keep connection alive
-            .timeout(Duration::from_secs(3600)) // 1 hour timeout for large files
+            // 16 GB takes hours on a slow line; a stalled download stops after 30 seconds below
+            .timeout(Duration::from_secs(12 * 3600))
             .connect_timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| anyhow!("Failed to create HTTP client: {}", e))?;
