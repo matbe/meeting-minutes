@@ -65,7 +65,7 @@ const ENGLISH_CACHE_FIELD: &str = "english_cache";
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct SummaryCacheSource {
     transcript_fingerprint: String,
-    notes_fingerprint: String,
+    context_fingerprint: String,
     custom_prompt_fingerprint: String,
     template_id: String,
     template_fingerprint: String,
@@ -101,7 +101,7 @@ fn stable_text_fingerprint(text: &str) -> String {
 #[allow(clippy::too_many_arguments)]
 fn build_summary_cache_source(
     text: &str,
-    notes: &str,
+    context: &str,
     custom_prompt: &str,
     template_id: &str,
     template_fingerprint: &str,
@@ -116,7 +116,7 @@ fn build_summary_cache_source(
 ) -> SummaryCacheSource {
     SummaryCacheSource {
         transcript_fingerprint: stable_text_fingerprint(text),
-        notes_fingerprint: stable_text_fingerprint(notes),
+        context_fingerprint: stable_text_fingerprint(context),
         custom_prompt_fingerprint: stable_text_fingerprint(custom_prompt),
         template_id: template_id.to_string(),
         template_fingerprint: template_fingerprint.to_string(),
@@ -509,7 +509,7 @@ impl SummaryService {
                 }
             }
         } else if provider == LLMProvider::BuiltInAI {
-            let overhead = report_prompt_overhead(&template, &inputs.notes, &custom_prompt);
+            let overhead = report_prompt_overhead(&template, &inputs.context, &custom_prompt);
             builtin_token_threshold(&model_name, overhead)
         } else {
             // Cloud providers (OpenAI, Claude, Groq, CustomOpenAI) handle large contexts automatically
@@ -536,7 +536,7 @@ impl SummaryService {
 
         let cache_source = build_summary_cache_source(
             text,
-            &inputs.notes,
+            &inputs.context.cache_key(),
             &custom_prompt,
             &template_id,
             &template_fingerprint,
@@ -584,7 +584,7 @@ impl SummaryService {
             &model_name,
             &final_api_key,
             text,
-            &inputs.notes,
+            &inputs.context,
             &custom_prompt,
             &template_id,
             &template,

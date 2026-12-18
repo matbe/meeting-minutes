@@ -109,7 +109,7 @@ async fn evaluate_summaries() {
         let language = detect_summary_language(&[inputs.transcript.clone()]).language;
 
         let threshold = optional("MEETILY_EVAL_THRESHOLD").unwrap_or_else(|| {
-            builtin_token_threshold(&model, report_prompt_overhead(&template, &inputs.notes, ""))
+            builtin_token_threshold(&model, report_prompt_overhead(&template, &inputs.context, ""))
         });
 
         for run in 1..=runs {
@@ -121,7 +121,7 @@ async fn evaluate_summaries() {
                 &model,
                 "",
                 &inputs.transcript,
-                &inputs.notes,
+                &inputs.context,
                 "",
                 &template_id,
                 &template,
@@ -146,7 +146,7 @@ async fn evaluate_summaries() {
                 runs_file,
                 "{meeting_id},{run},{model},{template_id},{threshold},{},{},{},{:.1},{}",
                 inputs.transcript.chars().count(),
-                inputs.notes.chars().count(),
+                inputs.context.notes.chars().count(),
                 summary.successful_chunk_count,
                 start.elapsed().as_secs_f64(),
                 summary.final_markdown.chars().count()

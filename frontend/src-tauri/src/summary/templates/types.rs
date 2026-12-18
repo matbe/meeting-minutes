@@ -84,18 +84,27 @@ impl Template {
     /// Generates section-specific instructions for the LLM
     pub fn to_section_instructions(&self) -> String {
         let mut instructions = String::from(
-            "- **For the main title (`# [AI-Generated Title]`):** Analyze the entire transcript and create a concise, descriptive title for the meeting.\n"
+            "- **For the main title (`# <Add Title here>`):** Analyze the entire transcript and create a concise, descriptive title for the meeting.\n"
         );
 
         for section in &self.sections {
+            let item_format = section.item_format.as_ref()
+                .or(section.example_item_format.as_ref());
+            let format = match section.format.as_str() {
+                // The item format below says it more exactly
+                "list" if item_format.is_some() => "",
+                "list" => " Format: a list.",
+                "string" => " Format: one short line.",
+                _ => " Format: paragraphs.",
+            };
             instructions.push_str(&format!(
-                "- **For the '{}' section:** {}.\n",
-                section.title, section.instruction
+                "- **For the '{}' section:** {}.{}\n",
+                section.title,
+                section.instruction.trim_end().trim_end_matches('.'),
+                format
             ));
 
             // Add item format instructions if present
-            let item_format = section.item_format.as_ref()
-                .or(section.example_item_format.as_ref());
 
             if let Some(format) = item_format {
                 instructions.push_str(&format!(
@@ -130,6 +139,34 @@ mod tests {
         };
 
         assert!(template.validate().is_ok());
+    }
+
+    #[test]
+    fn test_section_instructions_state_the_format() {
+        let section = |title: &str, format: &str, item_format: Option<&str>| TemplateSection {
+            title: title.to_string(),
+            instruction: "Describe it.".to_string(),
+            format: format.to_string(),
+            item_format: item_format.map(str::to_string),
+            example_item_format: None,
+        };
+        let instructions = Template {
+            name: "Test".to_string(),
+            description: "Test".to_string(),
+            sections: vec![
+                section("Summary", "paragraph", None),
+                section("Topics", "list", None),
+                section("Date", "string", None),
+                section("Actions", "list", Some("| Owner | Task |")),
+            ],
+        }
+        .to_section_instructions();
+
+        assert!(instructions.contains("'Summary' section:** Describe it. Format: paragraphs.\n"));
+        assert!(instructions.contains("'Topics' section:** Describe it. Format: a list.\n"));
+        assert!(instructions.contains("'Date' section:** Describe it. Format: one short line.\n"));
+        assert!(instructions.contains("'Actions' section:** Describe it.\n  - Items"));
+        assert!(instructions.contains("# <Add Title here>"));
     }
 
     #[test]

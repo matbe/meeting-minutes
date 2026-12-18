@@ -36,6 +36,14 @@ pub(crate) fn write_detected_summary_language_to_metadata(
     write_language_field_to_metadata(folder, DETECTED_SUMMARY_LANGUAGE_FIELD, summary_language)
 }
 
+/// Imported audio: the meeting row holds the time of the import, not of the meeting.
+pub(crate) fn is_imported_recording(folder: &Path) -> bool {
+    std::fs::read_to_string(metadata_path(folder))
+        .ok()
+        .and_then(|raw| parse_metadata_json(&raw).ok())
+        .is_some_and(|metadata| metadata["source"] == "import")
+}
+
 fn read_language_field_from_metadata(folder: &Path, field: &str) -> Result<Option<String>> {
     let metadata_path = metadata_path(folder);
     if !metadata_path.exists() {
