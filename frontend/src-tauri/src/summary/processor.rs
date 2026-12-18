@@ -251,6 +251,25 @@ fn build_final_report_system_prompt(
     )
 }
 
+fn build_final_report_user_prompt(
+    content_to_summarize: &str,
+    meeting_notes: &str,
+    custom_prompt: &str,
+) -> String {
+    let mut prompt = format!("<transcript_chunks>\n{content_to_summarize}\n</transcript_chunks>\n");
+    let context = [meeting_notes, custom_prompt]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    if !context.is_empty() {
+        prompt.push_str("\n\nUser Provided Context:\n\n<user_context>\n");
+        prompt.push_str(&context);
+        prompt.push_str("\n</user_context>");
+    }
+    prompt
+}
+
 /// Rough token count estimation using character count
 pub fn rough_token_count(s: &str) -> usize {
     let char_count = s.chars().count();
@@ -366,6 +385,7 @@ pub(crate) async fn generate_meeting_summary(
     model_name: &str,
     api_key: &str,
     text: &str,
+    meeting_notes: &str,
     custom_prompt: &str,
     template_id: &str,
     template: &Template,
@@ -492,13 +512,8 @@ pub(crate) async fn generate_meeting_summary(
                 &template.to_section_instructions(),
                 &template.to_markdown_structure(),
             );
-            let mut final_user_prompt =
-                format!("<transcript_chunks>\n{content_to_summarize}\n</transcript_chunks>\n");
-            if !custom_prompt.is_empty() {
-                final_user_prompt.push_str("\n\nUser Provided Context:\n\n<user_context>\n");
-                final_user_prompt.push_str(custom_prompt);
-                final_user_prompt.push_str("\n</user_context>");
-            }
+            let final_user_prompt =
+                build_final_report_user_prompt(&content_to_summarize, meeting_notes, custom_prompt);
             let completion = generate_summary(
                 client, provider, model_name, api_key, &final_system_prompt, &final_user_prompt,
                 ollama_endpoint, custom_openai_endpoint, max_tokens, temperature, top_p,
@@ -671,6 +686,19 @@ mod tests {
 
         assert!(prompt.contains(ENGLISH_BASE_SUMMARY_INSTRUCTION));
         assert!(prompt.contains("<transcript_chunk>"));
+    }
+
+    #[test]
+    fn final_report_user_prompt_contains_notes_and_custom_prompt() {
+        let prompt = build_final_report_user_prompt("transcript", "my notes", "extra context");
+        assert!(prompt.contains("<transcript_chunks>\ntranscript\n</transcript_chunks>"));
+        assert!(prompt.contains("<user_context>\nmy notes\n\nextra context\n</user_context>"));
+    }
+
+    #[test]
+    fn final_report_user_prompt_has_no_context_block_without_context() {
+        let prompt = build_final_report_user_prompt("transcript", "", "");
+        assert!(!prompt.contains("user_context"));
     }
 
     #[test]

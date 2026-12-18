@@ -13,6 +13,12 @@ interface UseNotesProps {
   autoSaveDelay?: number; // debounce ms, default 1500
 }
 
+interface PendingNotes {
+  meetingId: string;
+  markdown: string;
+  blocks?: Block[];
+}
+
 interface UseNotesReturn {
   notesMarkdown: string;
   notesBlocks: Block[] | null;
@@ -21,7 +27,8 @@ interface UseNotesReturn {
   isDirty: boolean;
   saveNotes: (markdown: string, blocks?: Block[], targetMeetingId?: string) => Promise<boolean>;
   updateNotes: (markdown: string, blocks?: Block[]) => void;
-  getNotesForPrompt: () => string;
+  /** Saves edits still waiting for the autosave now. Resolves to false when they could not be saved. */
+  flushNotes: () => Promise<boolean>;
 }
 
 export function useNotes({ meetingId, autoSaveDelay = 1500 }: UseNotesProps): UseNotesReturn {
@@ -33,8 +40,11 @@ export function useNotes({ meetingId, autoSaveDelay = 1500 }: UseNotesProps): Us
 
   const saveTimerRef = useRef<NodeJS.Timeout | null>(null);
   const currentMeetingIdRef = useRef<string | null>(null);
-  const latestMarkdownRef = useRef<string>('');
   const latestBlocksRef = useRef<Block[] | null>(null);
+  // Edits not saved yet, with the meeting they belong to
+  const pendingNotesRef = useRef<PendingNotes | null>(null);
+  // Saves run one after another, so an older text can never land on top of a newer one
+  const saveQueueRef = useRef<Promise<boolean>>(Promise.resolve(true));
 
   // Load notes when meetingId changes
   useEffect(() => {
@@ -76,14 +86,12 @@ export function useNotes({ meetingId, autoSaveDelay = 1500 }: UseNotesProps): Us
         }
 
         setNotesMarkdown(response.notes_markdown ?? '');
-        latestMarkdownRef.current = response.notes_markdown ?? '';
         setIsDirty(false);
       } catch (error) {
         console.error('Failed to load meeting notes:', error);
         // Not a fatal error - just means no notes yet
         setNotesMarkdown('');
         setNotesBlocks(null);
-        latestMarkdownRef.current = '';
         latestBlocksRef.current = null;
       } finally {
         setIsLoading(false);
@@ -92,15 +100,6 @@ export function useNotes({ meetingId, autoSaveDelay = 1500 }: UseNotesProps): Us
 
     loadNotes();
   }, [meetingId]);
-
-  // Cleanup timer on unmount
-  useEffect(() => {
-    return () => {
-      if (saveTimerRef.current) {
-        clearTimeout(saveTimerRef.current);
-      }
-    };
-  }, []);
 
   // Save notes to database
   const saveNotes = useCallback(async (markdown: string, blocks?: Block[], targetMeetingId?: string) => {
@@ -117,14 +116,15 @@ export function useNotes({ meetingId, autoSaveDelay = 1500 }: UseNotesProps): Us
         notesJson: blocks ? JSON.stringify(blocks) : null,
       });
 
-      if (currentMeetingIdRef.current === idToSaveTo) {
-        setNotesMarkdown(markdown);
-        setNotesBlocks(blocks ?? null);
-        latestMarkdownRef.current = markdown;
-        latestBlocksRef.current = blocks ?? null;
+      // Keep what the user typed while this save was running
+      if (!pendingNotesRef.current) {
+        if (currentMeetingIdRef.current === idToSaveTo) {
+          setNotesMarkdown(markdown);
+          setNotesBlocks(blocks ?? null);
+          latestBlocksRef.current = blocks ?? null;
+        }
+        setIsDirty(false);
       }
-
-      setIsDirty(false);
       console.log('📝 Notes saved for meeting:', idToSaveTo);
       return true;
     } catch (error) {
@@ -135,14 +135,48 @@ export function useNotes({ meetingId, autoSaveDelay = 1500 }: UseNotesProps): Us
     }
   }, [meetingId]);
 
+  const flushNotes = useCallback((): Promise<boolean> => {
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+
+    const save = saveQueueRef.current.then(async () => {
+      const pending = pendingNotesRef.current;
+      if (!pending) return true;
+
+      pendingNotesRef.current = null;
+      const saved = await saveNotes(pending.markdown, pending.blocks, pending.meetingId);
+      if (!saved && !pendingNotesRef.current) {
+        pendingNotesRef.current = pending; // the next flush tries again
+      }
+      return saved;
+    });
+    saveQueueRef.current = save;
+    return save;
+  }, [saveNotes]);
+
+  // Save what is still waiting when the meeting changes or the page closes
+  useEffect(() => {
+    return () => {
+      void flushNotes();
+    };
+  }, [flushNotes]);
+
   // Update notes with debounced auto-save
   const updateNotes = useCallback((markdown: string, blocks?: Block[]) => {
     setNotesMarkdown(markdown);
-    latestMarkdownRef.current = markdown;
     if (blocks) {
       setNotesBlocks(blocks);
       latestBlocksRef.current = blocks;
     }
+    if (!meetingId) return;
+
+    pendingNotesRef.current = {
+      meetingId,
+      markdown,
+      blocks: latestBlocksRef.current ?? undefined,
+    };
     setIsDirty(true);
 
     // Debounced auto-save
@@ -151,14 +185,9 @@ export function useNotes({ meetingId, autoSaveDelay = 1500 }: UseNotesProps): Us
     }
 
     saveTimerRef.current = setTimeout(() => {
-      saveNotes(latestMarkdownRef.current, latestBlocksRef.current ?? undefined);
+      void flushNotes();
     }, autoSaveDelay);
-  }, [saveNotes, autoSaveDelay]);
-
-  // Get notes content for use as customPrompt in summarization
-  const getNotesForPrompt = useCallback((): string => {
-    return latestMarkdownRef.current || '';
-  }, []);
+  }, [meetingId, flushNotes, autoSaveDelay]);
 
   return {
     notesMarkdown,
@@ -168,6 +197,6 @@ export function useNotes({ meetingId, autoSaveDelay = 1500 }: UseNotesProps): Us
     isDirty,
     saveNotes,
     updateNotes,
-    getNotesForPrompt,
+    flushNotes,
   };
 }

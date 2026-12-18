@@ -1,6 +1,7 @@
 use crate::database::repositories::{
     meeting::MeetingsRepository, setting::SettingsRepository, summary::SummaryProcessesRepository,
 };
+use crate::summary::inputs::load_summary_inputs;
 use crate::summary::llm_client::LLMProvider;
 use crate::summary::language_detection::detect_summary_language;
 use crate::summary::metadata::read_detected_summary_language_from_metadata;
@@ -63,6 +64,7 @@ const ENGLISH_CACHE_FIELD: &str = "english_cache";
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct SummaryCacheSource {
     transcript_fingerprint: String,
+    notes_fingerprint: String,
     custom_prompt_fingerprint: String,
     template_id: String,
     template_fingerprint: String,
@@ -98,6 +100,7 @@ fn stable_text_fingerprint(text: &str) -> String {
 #[allow(clippy::too_many_arguments)]
 fn build_summary_cache_source(
     text: &str,
+    notes: &str,
     custom_prompt: &str,
     template_id: &str,
     template_fingerprint: &str,
@@ -112,6 +115,7 @@ fn build_summary_cache_source(
 ) -> SummaryCacheSource {
     SummaryCacheSource {
         transcript_fingerprint: stable_text_fingerprint(text),
+        notes_fingerprint: stable_text_fingerprint(notes),
         custom_prompt_fingerprint: stable_text_fingerprint(custom_prompt),
         template_id: template_id.to_string(),
         template_fingerprint: template_fingerprint.to_string(),
@@ -351,6 +355,14 @@ impl SummaryService {
             meeting_id
         );
 
+        let inputs = match load_summary_inputs(&pool, &meeting_id).await {
+            Ok(inputs) => inputs,
+            Err(e) => {
+                Self::fail_and_cleanup(&pool, &meeting_id, started_at, &e).await;
+                return;
+            }
+        };
+
         // Parse provider
         let provider = match LLMProvider::from_str(&model_provider) {
             Ok(p) => p,
@@ -507,6 +519,7 @@ impl SummaryService {
 
         let cache_source = build_summary_cache_source(
             &text,
+            &inputs.notes,
             &custom_prompt,
             &template_id,
             &template_fingerprint,
@@ -554,6 +567,7 @@ impl SummaryService {
             &model_name,
             &final_api_key,
             &text,
+            &inputs.notes,
             &custom_prompt,
             &template_id,
             &template,
@@ -794,6 +808,7 @@ mod tests {
         let template_fingerprint = stable_text_fingerprint("standard template prompt");
         build_summary_cache_source(
             "transcript body",
+            "meeting notes",
             "custom prompt",
             "standard_meeting",
             &template_fingerprint,
@@ -902,6 +917,7 @@ mod tests {
         let changed_sources = [
             build_summary_cache_source(
                 "changed transcript",
+                "meeting notes",
                 "custom prompt",
                 "standard_meeting",
                 &template_fingerprint,
@@ -916,6 +932,22 @@ mod tests {
             ),
             build_summary_cache_source(
                 "transcript body",
+                "changed notes",
+                "custom prompt",
+                "standard_meeting",
+                &template_fingerprint,
+                3700,
+                "ollama",
+                "gemma3:1b",
+                Some("http://localhost:11434"),
+                None,
+                None,
+                None,
+                None,
+            ),
+            build_summary_cache_source(
+                "transcript body",
+                "meeting notes",
                 "changed prompt",
                 "standard_meeting",
                 &template_fingerprint,
@@ -930,6 +962,7 @@ mod tests {
             ),
             build_summary_cache_source(
                 "transcript body",
+                "meeting notes",
                 "custom prompt",
                 "daily_standup",
                 &template_fingerprint,
@@ -944,6 +977,7 @@ mod tests {
             ),
             build_summary_cache_source(
                 "transcript body",
+                "meeting notes",
                 "custom prompt",
                 "standard_meeting",
                 &template_fingerprint,
@@ -958,6 +992,7 @@ mod tests {
             ),
             build_summary_cache_source(
                 "transcript body",
+                "meeting notes",
                 "custom prompt",
                 "standard_meeting",
                 &template_fingerprint,
@@ -972,6 +1007,7 @@ mod tests {
             ),
             build_summary_cache_source(
                 "transcript body",
+                "meeting notes",
                 "custom prompt",
                 "standard_meeting",
                 &template_fingerprint,
@@ -986,6 +1022,7 @@ mod tests {
             ),
             build_summary_cache_source(
                 "transcript body",
+                "meeting notes",
                 "custom prompt",
                 "standard_meeting",
                 &template_fingerprint,

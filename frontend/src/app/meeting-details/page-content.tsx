@@ -60,7 +60,6 @@ export default function PageContent({
   });
 
   // State
-  const [customPrompt, setCustomPrompt] = useState<string>('');
   const isRecording = false;
   const [activeTab, setActiveTab] = useState<MeetingDetailsTab>('transcript');
 
@@ -195,6 +194,27 @@ export default function PageContent({
     onOpenModelSettings: handleOpenModelSettings,
     autoUpdateMeetingName: autoUpdateMeetingName,
   });
+
+  // The summarizer reads the notes from the database, so save the last edits before every run
+  const { flushNotes } = notes;
+  const { handleGenerateSummary, handleRegenerateSummary } = summaryGeneration;
+  const saveNotesBeforeSummary = useCallback(async () => {
+    if (!(await flushNotes())) {
+      toast.warning('Could not save your latest notes', {
+        description: 'The summary uses the last saved version of your notes.',
+      });
+    }
+  }, [flushNotes]);
+
+  const generateSummaryWithNotes = useCallback(async () => {
+    await saveNotesBeforeSummary();
+    await handleGenerateSummary();
+  }, [saveNotesBeforeSummary, handleGenerateSummary]);
+
+  const regenerateSummaryWithNotes = useCallback(async () => {
+    await saveNotesBeforeSummary();
+    await handleRegenerateSummary();
+  }, [saveNotesBeforeSummary, handleRegenerateSummary]);
 
   const copyOperations = useCopyOperations({
     meeting,
@@ -500,7 +520,7 @@ export default function PageContent({
     autoGenerationStartedMeetingIdRef.current = meeting.id;
     console.log(`🤖 Auto-generating summary with ${modelConfig.provider}/${modelConfig.model}...`);
     onAutoGenerateComplete?.();
-    void summaryGeneration.handleGenerateSummary('');
+    void generateSummaryWithNotes();
   }, [
     shouldAutoGenerate,
     meeting.id,
@@ -508,7 +528,7 @@ export default function PageContent({
     isModelConfigLoading,
     modelConfig.provider,
     modelConfig.model,
-    summaryGeneration.handleGenerateSummary,
+    generateSummaryWithNotes,
     summaryGeneration.summaryStatus,
     onAutoGenerateComplete,
   ]);
@@ -574,14 +594,13 @@ export default function PageContent({
               modelConfig={modelConfig}
               setModelConfig={setModelConfig}
               onSaveModelConfig={handleSaveModelConfig}
-              onGenerateSummary={summaryGeneration.handleGenerateSummary}
+              onGenerateSummary={generateSummaryWithNotes}
               onStopGeneration={summaryGeneration.handleStopGeneration}
-              customPrompt={notes.getNotesForPrompt() || customPrompt}
               onSaveSummary={meetingData.handleSaveSummary}
               onSummaryChange={meetingData.handleSummaryChange}
               onDirtyChange={meetingData.setIsSummaryDirty}
               summaryError={summaryGeneration.summaryError}
-              onRegenerateSummary={summaryGeneration.handleRegenerateSummary}
+              onRegenerateSummary={regenerateSummaryWithNotes}
               getSummaryStatusMessage={summaryGeneration.getSummaryStatusMessage}
               availableTemplates={templates.availableTemplates}
               selectedTemplate={templates.selectedTemplate}

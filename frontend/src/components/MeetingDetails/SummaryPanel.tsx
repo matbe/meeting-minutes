@@ -60,9 +60,8 @@ interface SummaryPanelProps {
   modelConfig: ModelConfig;
   setModelConfig: (config: ModelConfig | ((prev: ModelConfig) => ModelConfig)) => void;
   onSaveModelConfig: (config?: ModelConfig) => Promise<void>;
-  onGenerateSummary: (customPrompt: string) => Promise<void>;
+  onGenerateSummary: () => Promise<void>;
   onStopGeneration: () => void;
-  customPrompt: string;
   onSaveSummary: (summary: MeetingSummary) => Promise<void>;
   onSummaryChange: (summary: MeetingSummary) => void;
   onDirtyChange: (isDirty: boolean) => void;
@@ -111,7 +110,6 @@ export function SummaryPanel({
   onSaveModelConfig,
   onGenerateSummary,
   onStopGeneration,
-  customPrompt,
   onSaveSummary,
   onSummaryChange,
   onDirtyChange,
@@ -291,8 +289,8 @@ export function SummaryPanel({
   }, [aiSummary, summaryRef]);
 
   const runGenerateSummary = useCallback(async () => {
-    await onGenerateSummary(customPrompt);
-  }, [onGenerateSummary, customPrompt]);
+    await onGenerateSummary();
+  }, [onGenerateSummary]);
 
   const handleGenerateSummaryWithConfirm = useCallback(async () => {
     if (hasExistingSummaryContent()) {
@@ -436,7 +434,6 @@ export function SummaryPanel({
       onSaveModelConfig={onSaveModelConfig}
       onGenerateSummary={handleGenerateSummaryWithConfirm}
       onStopGeneration={onStopGeneration}
-      customPrompt={customPrompt}
       summaryStatus={summaryStatus}
       availableTemplates={availableTemplates}
       selectedTemplate={selectedTemplate}

@@ -368,7 +368,6 @@ export default function Home() {
             onSaveModelConfig={async () => {}}
             onGenerateSummary={async () => {}}
             onStopGeneration={() => {}}
-            customPrompt=""
             onSaveSummary={async () => {}}
             onSummaryChange={() => {}}
             onDirtyChange={() => {}}
