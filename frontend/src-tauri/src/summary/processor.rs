@@ -215,10 +215,18 @@ fn translation_system_prompt(target_language: &str) -> String {
     )
 }
 
-fn build_chunk_summary_user_prompt(chunk: &str) -> String {
+/// Asks for facts instead of a summary: the report is written from these lists, so what is
+/// left out or smoothed over here is gone.
+fn build_chunk_summary_user_prompt(chunk: &str, context: &MeetingContext) -> String {
     format!(
-        "{ENGLISH_BASE_SUMMARY_INSTRUCTION}\n\nProvide a concise but comprehensive summary of the following transcript chunk. Capture all key points, decisions, action items, and mentioned individuals. Do not include reasoning, self-correction, or meta-commentary — output only the summary content.\n\n<transcript_chunk>\n{chunk}\n</transcript_chunk>"
+        "{ENGLISH_BASE_SUMMARY_INSTRUCTION}\n\nA meeting report will be written from your notes on this part of the transcript, without the transcript itself. List every fact in it: topics with their details, decisions and the reasons for them, action items with owner and due date when stated, problems, open questions, numbers, versions, products and people. Start each line with the `[MM:SS]` marker it comes from. Spell names and terms as in `<meeting_notes>` and `<glossary>`, but do not list points that appear only there. Do not include reasoning, self-correction, or meta-commentary — output only the list.\n\n{}<transcript_chunk>\n{chunk}\n</transcript_chunk>",
+        context.to_prompt_blocks()
     )
+}
+
+/// Combining blurs the extracted facts, so it only happens when they do not fit the report prompt.
+fn needs_combining(extracts: &str, token_threshold: usize) -> bool {
+    rough_token_count(extracts) >= token_threshold
 }
 
 fn build_combine_summary_user_prompt(combined_text: &str) -> String {
@@ -440,7 +448,7 @@ pub(crate) async fn generate_meeting_summary(
                     if cancellation_token.is_some_and(CancellationToken::is_cancelled) {
                         return Err("Summary generation was cancelled".to_string());
                     }
-                    let prompt = build_chunk_summary_user_prompt(chunk);
+                    let prompt = build_chunk_summary_user_prompt(chunk, context);
                     for attempt in 1..=MAX_CHUNK_ATTEMPTS {
                         let result = match generate_summary(
                             client, provider, model_name, api_key, "You are an expert meeting summarizer.",
@@ -500,10 +508,11 @@ pub(crate) async fn generate_meeting_summary(
                     return Err("Multi-level summarization failed: No chunks were processed successfully.".to_string());
                 }
                 successful_chunk_count = chunk_summaries.len() as i64;
-                content_to_summarize = if chunk_summaries.len() == 1 {
-                    chunk_summaries.remove(0)
+                let joined = chunk_summaries.join("\n\n");
+                content_to_summarize = if !needs_combining(&joined, token_threshold) {
+                    joined
                 } else {
-                    let prompt = build_combine_summary_user_prompt(&chunk_summaries.join("\n---\n"));
+                    let prompt = build_combine_summary_user_prompt(&joined);
                     let completion = generate_summary(
                         client, provider, model_name, api_key,
                         "You are an expert at synthesizing meeting summaries.", &prompt,
@@ -696,7 +705,7 @@ mod tests {
 
     #[test]
     fn chunk_summary_prompt_forces_english_base_output() {
-        let prompt = build_chunk_summary_user_prompt("会議の内容");
+        let prompt = build_chunk_summary_user_prompt("会議の内容", &MeetingContext::default());
 
         assert!(prompt.contains(ENGLISH_BASE_SUMMARY_INSTRUCTION));
         assert!(prompt.contains("<transcript_chunk>"));
@@ -753,8 +762,28 @@ mod tests {
     }
 
     #[test]
+    fn chunk_prompt_gets_the_notes_and_the_glossary() {
+        let context = MeetingContext {
+            notes: "my notes".to_string(),
+            glossary: "Kubernetes".to_string(),
+            ..Default::default()
+        };
+        let prompt = build_chunk_summary_user_prompt("[00:01] Hello", &context);
+        assert!(prompt.contains("<meeting_notes>\nmy notes\n</meeting_notes>"));
+        assert!(prompt.contains("<glossary>\nKubernetes\n</glossary>"));
+        assert!(prompt.ends_with("<transcript_chunk>\n[00:01] Hello\n</transcript_chunk>"));
+    }
+
+    #[test]
+    fn extracts_are_combined_only_when_they_do_not_fit() {
+        let extracts = "x".repeat(1000); // 350 tokens
+        assert!(!needs_combining(&extracts, 351));
+        assert!(needs_combining(&extracts, 350));
+    }
+
+    #[test]
     fn chunk_prompt_forbids_reasoning_output() {
-        let prompt = build_chunk_summary_user_prompt("x");
+        let prompt = build_chunk_summary_user_prompt("x", &MeetingContext::default());
         assert!(
             prompt.contains("Do not include reasoning")
                 || prompt.contains("meta-commentary")
